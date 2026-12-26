@@ -90,6 +90,7 @@ priv fn eval_frame_commit<Rig: Painter, T: ui.engine.TextSystem>(
     stage.scene3d.sampling_frame(ns_to_frame(t_ns,stage.output.fps))
     stage.scene3d.seal_patch(scene.geometry)
     stage.layer_seal(slab.v.decl.len())
+    stage.tag_seal_all(slab.v.decl.len())
     eval_place(slab.v.decl, vw, vh, text, mut slab.laid)
     commit_with_scratch(slab.v.decl, slab.laid, t_ns, mut scratch, mut slab.shown)
     stage.apply_bleeds(slab.v.decl, t_ns, mut slab.shown)
@@ -351,6 +352,19 @@ priv fn eval_scene_frame_finish(
             }
         }
     }
+}
+
+/// Recomputes the exact pre-camera `Shown` from the already-laid-out `slab` and `stage` so
+/// inspection readers (`--dump-layout`) map primitives back to slab nodes identically to what
+/// `ui.engine.encode_gpu` saw before `CameraPose.apply_shown` projected or culled clips.
+pub fn eval_pre_camera_shown(
+    stage: Stage,
+    t_ns: u64,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut scratch: EvalScratch,
+) {
+    commit_with_scratch(slab.v.decl, slab.laid, t_ns, mut scratch, mut slab.shown)
+    stage.apply_bleeds(slab.v.decl, t_ns, mut slab.shown)
 }
 
 /// Evaluates one frame of `scene` purely on CPU into `slab`, `stage`, and `fb`, reusing the

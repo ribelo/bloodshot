@@ -132,68 +132,286 @@ priv fn append_camera_json(mut out: str, rig: Option<CameraRig>, spec: CanvasSpe
     out.push("],")
 }
 
-/// `encode_gpu` copies each row's clip verbatim, independently of which rows emit ink. After
-/// evaluation, tag the dump's disposable slab with row numbers and encode into separate scratch:
-/// this recovers the exact source of coincident boxes without duplicating style/emission rules.
-/// Stage underlays precede this stream; lights, vignette and callouts follow it and have no Id.
-priv fn layout_sources(decl: ui.engine.Decl, mut shown: ui.engine.Shown, theme: ui.tokens.Theme) -> ui.engine.FrameBuffers {
-    for i in 0..shown.clip.len() {
-        shown.clip[i] = ui.Rect.new((i + 1).to_f32(), 0.0, 1.0, 1.0)
+@derive(Copy)
+priv struct SourceRange {
+    lo: u64
+    hi: u64
+    q_lo: u64
+    q_hi: u64
+    r_lo: u64
+    r_hi: u64
+}
+
+/// Maps every slab-emitted quad in `fb.quads` (after `stage.under`) and every slab-emitted run in
+/// `fb.runs` back to its exact slab row by divide-and-conquer prefix masking over `ui.engine.encode_gpu`
+/// itself on the pre-camera `Shown`. Because `encode_gpu` is the sole authority for culling and
+/// emission, surfaces, text, buttons, `decl.paints`, `shown.field_paints`, `decl.paint_texts`,
+/// rounded/own clips, and non-finite clips all stay strictly 1:1 with zero duplicated predicates.
+priv fn layout_node_sources(
+    decl: ui.engine.Decl,
+    mut shown: ui.engine.Shown,
+    theme: ui.tokens.Theme,
+) -> (Vec<u64>, Vec<u64>) {
+    let n = shown.id.len()
+    let probe = bloodshot.gpu.frame_buffers()
+    ui.engine.encode_gpu(decl, shown, theme, mut probe)
+    let total_q = probe.quads.len()
+    let total_r = probe.runs.len()
+    let quad_nodes: Vec<u64> = Vec.filled(total_q, std.u64.MAX)
+    let run_nodes: Vec<u64> = Vec.filled(total_r, std.u64.MAX)
+    if n == 0 || (total_q == 0 && total_r == 0) {
+        return (quad_nodes, run_nodes)
     }
-    let sources = bloodshot.gpu.frame_buffers()
-    ui.engine.encode_gpu(decl, shown, theme, mut sources)
-    sources
+
+    let orig_presented = shown.presented.clone()
+    let orig_alpha = shown.alpha.clone()
+    let orig_clip = shown.clip.clone()
+    let empty_c = ui.engine.empty_clip()
+    let zero_r = ui.Rect.zero()
+
+    let stack: Vec<SourceRange> = [SourceRange { lo: 0, hi: n, q_lo: 0, q_hi: total_q, r_lo: 0, r_hi: total_r }]
+    while stack.len() > 0 {
+        let cur = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if cur.q_hi <= cur.q_lo && cur.r_hi <= cur.r_lo { continue }
+        if cur.hi <= cur.lo { continue }
+        if cur.hi - cur.lo == 1 {
+            for q in cur.q_lo..cur.q_hi { quad_nodes[q] = cur.lo }
+            for r in cur.r_lo..cur.r_hi { run_nodes[r] = cur.lo }
+            continue
+        }
+        let mid = cur.lo + (cur.hi - cur.lo) / 2
+        for i in 0..mid {
+            shown.presented[i] = orig_presented[i]
+            shown.alpha[i] = orig_alpha[i]
+            shown.clip[i] = orig_clip[i]
+        }
+        for i in mid..n {
+            shown.presented[i] = zero_r
+            shown.alpha[i] = 0.0
+            shown.clip[i] = empty_c
+        }
+        ui.engine.encode_gpu(decl, shown, theme, mut probe)
+        let q_mid = std.num.min<u64>(std.num.max<u64>(probe.quads.len(), cur.q_lo), cur.q_hi)
+        let r_mid = std.num.min<u64>(std.num.max<u64>(probe.runs.len(), cur.r_lo), cur.r_hi)
+        if cur.q_hi > q_mid || cur.r_hi > r_mid {
+            stack.push(SourceRange { lo: mid, hi: cur.hi, q_lo: q_mid, q_hi: cur.q_hi, r_lo: r_mid, r_hi: cur.r_hi })
+        }
+        if q_mid > cur.q_lo || r_mid > cur.r_lo {
+            stack.push(SourceRange { lo: cur.lo, hi: mid, q_lo: cur.q_lo, q_hi: q_mid, r_lo: cur.r_lo, r_hi: r_mid })
+        }
+    }
+
+    for i in 0..n {
+        shown.presented[i] = orig_presented[i]
+        shown.alpha[i] = orig_alpha[i]
+        shown.clip[i] = orig_clip[i]
+    }
+    (quad_nodes, run_nodes)
+}
+
+priv fn inline_clip_opt(clip: simd<f32, 4>) -> Option<ui.Rect> {
+    let ca = std.simd.f32x4.to_array(clip)
+    if ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0 { .None }
+    else { .Some(ui.Rect.new(ca[0], ca[1], ca[2], ca[3])) }
+}
+
+priv fn slot_clip_opt(ix: u64, clips: [ui.engine.ClipRect]) -> Option<ui.Rect> {
+    if ix >= clips.len { return .Some(ui.engine.empty_clip()) }
+    let ca = std.simd.f32x4.to_array(clips[ix].rect)
+    .Some(ui.Rect.new(ca[0], ca[1], ca[2], ca[3]))
+}
+
+/// Resolves a `TextRun`'s effective clip rect, decoding `RUN_CLIP_INDEX` / `RUN_BANDED` clip slots.
+priv fn resolve_run_clip(tr: ui.engine.TextRun, clips: [ui.engine.ClipRect]) -> Option<ui.Rect> {
+    if (tr.align & ui.engine.RUN_CLIP_INDEX) == 0u8 { return inline_clip_opt(tr.clip) }
+    let raw_ix = std.simd.f32x4.to_array(tr.clip)[0].to_bits()
+    if (tr.align & ui.engine.RUN_BANDED) != 0u8 && raw_ix == ui.engine.NO_CLIP { return .None }
+    slot_clip_opt(raw_ix.to_u64(), clips)
+}
+
+/// Resolves a `QuadInst`'s effective clip rect, decoding `QUAD_CLIP_INDEX` clip slots.
+priv fn resolve_quad_clip(q: ui.engine.QuadInst, clips: [ui.engine.ClipRect]) -> Option<ui.Rect> {
+    if (q.flags & ui.engine.QUAD_CLIP_INDEX) == 0u32 { return inline_clip_opt(q.clip) }
+    slot_clip_opt((q.flags >> 16u32).to_u64(), clips)
+}
+
+priv fn unpack_clip_opt(clip_opt: Option<ui.Rect>) -> (bool, f32, f32, f32, f32) {
+    match clip_opt {
+        .Some(cr) => (true, cr.x, cr.y, cr.w, cr.h)
+        .None => (false, 0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// Keep all 64 bits of a real ui.Id in JSON readers that parse numbers as doubles.
-priv fn layout_source_json(clip: simd<f32, 4>, shown: ui.engine.Shown, layers: [bloodshot.gpu.LayerInst]) -> str {
-    let tag = std.simd.f32x4.to_array(clip)[0].to_u64()
-    if tag == 0 || tag > shown.id.len() { return "\"id\":null" }
-    let node = tag - 1
-    let id = shown.id[node]
-    let key = if id.is_none() { "null" } else { "\"${id.bits}\"" }
-    match bloodshot.gpu.layer_of_node(layers, node) {
-        Option.Some(k) => "\"id\":$key,\"layer\":$k"
-        Option.None => "\"id\":$key"
+priv fn format_source_json(node: Option<u64>, layer: Option<u64>, shown: ui.engine.Shown) -> str {
+    let key = match node {
+        .Some(n) => {
+            if n < shown.id.len() && !shown.id[n].is_none() { "\"${shown.id[n].bits}\"" } else { "null" }
+        }
+        .None => "null"
+    }
+    match layer {
+        .Some(k) => "\"id\":$key,\"layer\":$k"
+        .None => "\"id\":$key"
     }
 }
 
-priv fn layout_box_source_json(i: u64, sources: ui.engine.FrameBuffers, shown: ui.engine.Shown, stage: Stage) -> str {
-    if i < stage.under.len() { return "\"id\":null" }
-    let q = i - stage.under.len()
-    if q < sources.quads.len() {
-        return layout_source_json(sources.quads[q].clip, shown, stage.layers)
+@derive(Copy)
+priv struct TagBoundsAcc {
+    has_bounds: bool = false
+    bx0: f32 = 0.0
+    by0: f32 = 0.0
+    bx1: f32 = 0.0
+    by1: f32 = 0.0
+    has_vis: bool = false
+    vx0: f32 = 0.0
+    vy0: f32 = 0.0
+    vx1: f32 = 0.0
+    vy1: f32 = 0.0
+    run_count: u64 = 0
+    box_count: u64 = 0
+}
+
+priv fn include_bounds(mut has: bool, mut x0: f32, mut y0: f32, mut x1: f32, mut y1: f32, r: ui.Rect) {
+    let rx0 = finite_f32(r.x)
+    let ry0 = finite_f32(r.y)
+    let rx1 = finite_f32(r.x + r.w)
+    let ry1 = finite_f32(r.y + r.h)
+    if !has {
+        has = true; x0 = rx0; y0 = ry0; x1 = rx1; y1 = ry1
+    } else {
+        x0 = std.num.min<f32>(x0, rx0); y0 = std.num.min<f32>(y0, ry0)
+        x1 = std.num.max<f32>(x1, rx1); y1 = std.num.max<f32>(y1, ry1)
     }
-    // World lights have no slab identity, but can still be part of a pre-comp.
-    let light = q - sources.quads.len()
+}
+
+priv fn include_tag_rect(mut acc: TagBoundsAcc, full_r: ui.Rect, vis_r: ui.Rect, is_run: bool) {
+    if is_run { acc.run_count += 1 } else { acc.box_count += 1 }
+    include_bounds(mut acc.has_bounds, mut acc.bx0, mut acc.by0, mut acc.bx1, mut acc.by1, full_r)
+    include_bounds(mut acc.has_vis, mut acc.vx0, mut acc.vy0, mut acc.vx1, mut acc.vy1, vis_r)
+}
+
+priv fn box_node_and_layer(
+    i: u64,
+    quad_nodes: [u64],
+    shown: ui.engine.Shown,
+    stage: Stage,
+) -> (Option<u64>, Option<u64>) {
+    if i < stage.under.len() { return (.None, .None) }
+    let q = i - stage.under.len()
+    if q < quad_nodes.len {
+        let n = quad_nodes[q]
+        if n < shown.id.len() {
+            return (.Some(n), bloodshot.gpu.layer_of_node(stage.layers.view_of(), n))
+        }
+        return (.None, .None)
+    }
+    let light = q - quad_nodes.len
     if light < stage.lights.len() {
         for k in 0..stage.layers.len() {
             let pass = bloodshot.gpu.LayerPass.Layer { index: k }
-            if pass.draws_item(stage.layers, light, 0) { return "\"id\":null,\"layer\":$k" }
+            if pass.draws_item(stage.layers, light, 0) { return (.None, .Some(k)) }
         }
     }
-    "\"id\":null"
+    (.None, .None)
 }
 
-/// Evaluates `scene` at `t_ns` on CPU. Run and box rects remain the original layout stream
-/// (after the vector camera, before layer and lens compositing); `layer` indexes `layers` if set.
-pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
+/// Geometric-mean linear scale (`sqrt(|det|)`) of `layers[layer_idx]`, representing effective
+/// rendered font scale under isotropic or anisotropic pre-comp layer transforms.
+priv fn layer_scale_factor(layers: [bloodshot.gpu.LayerInst], layer_idx: Option<u64>) -> f32 {
+    let .Some(k) = layer_idx else { return 1.0 }
+    if k >= layers.len { return 1.0 }
+    let x = layers[k].xform
+    if x.affine_basis() is .Some(m) {
+        let d = m.det().abs()
+        return if d > 0.0 { std.f64.sqrt(d).to_f32() } else { 0.0 }
+    }
+    std.f32.sqrt((x.sx * x.sy).abs())
+}
+
+priv fn map_rect_for_layer(r: ui.Rect, layers: [bloodshot.gpu.LayerInst], layer_idx: Option<u64>) -> ui.Rect {
+    let .Some(k) = layer_idx else { return r }
+    if k >= layers.len { return r }
+    layers[k].xform.map_rect(r)
+}
+
+priv fn format_node_tags_json(node: Option<u64>, tags: [SemanticTag]) -> str {
+    let out = "\"tags\":["
+    if node is .Some(n) {
+        let first = true
+        for ti in 0..tags.len {
+            let t = tags[ti]
+            if n >= t.node_lo && n < t.node_hi {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(t.name))
+            }
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn record_node_tags(
+    node: Option<u64>,
+    tags: [SemanticTag],
+    mut accs: Vec<TagBoundsAcc>,
+    full_r: ui.Rect,
+    vis_r: ui.Rect,
+    is_run: bool,
+) {
+    let .Some(n) = node else { return }
+    for ti in 0..tags.len {
+        let t = tags[ti]
+        if n >= t.node_lo && n < t.node_hi {
+            let cur = accs[ti]
+            include_tag_rect(mut cur, full_r, vis_r, is_run)
+            accs[ti] = cur
+        }
+    }
+}
+
+priv fn append_views_json(mut out: str, tags: [SemanticTag], accs: [TagBoundsAcc]) {
+    out.push(",\"views\":[")
+    for ti in 0..tags.len {
+        if ti > 0 { out.push(",") }
+        let t = tags[ti]
+        let a = accs[ti]
+        let prims = a.run_count + a.box_count
+        let bounds_s = if a.has_bounds {
+            fmt_rect_json(a.bx0, a.by0, a.bx1 - a.bx0, a.by1 - a.by0)
+        } else { "null" }
+        let vis_s = if a.has_vis {
+            fmt_rect_json(a.vx0, a.vy0, a.vx1 - a.vx0, a.vy1 - a.vy0)
+        } else { "null" }
+        out.push("{\"name\":${std.json.encode(t.name)},\"node_lo\":${t.node_lo},\"node_hi\":${t.node_hi},")
+        out.push("\"run_count\":${a.run_count},\"box_count\":${a.box_count},\"primitive_count\":$prims,")
+        out.push("\"bounds\":$bounds_s,\"visible_bounds\":$vis_s}")
+    }
+    out.push("]")
+}
+
+priv fn dump_evaluated_frame_json<Rig: Painter>(
     scene: Scene<Rig>,
     spec: CanvasSpec,
     t_ns: u64,
-    text: T,
+    frame: u64,
+    stage: Stage,
+    mut slab: ui.engine.Frame<PreviewMsg>,
+    mut eval_scratch: EvalScratch,
+    fb: ui.engine.FrameBuffers,
 ) -> str {
     let vw = spec.logical_w()
     let vh = spec.logical_h()
-    let frame = ns_to_frame(t_ns, spec.fps)
-    let (stage, slab, eval_scratch, fb) = EvalHarness.for_spec(scene.tl, spec).split()
-    eval_scene_frame_into(scene, frame, t_ns, text, mut stage, mut slab, mut eval_scratch, mut fb)
-
-    let sources = layout_sources(slab.v.decl, mut slab.shown, spec.theme)
+    eval_pre_camera_shown(stage, t_ns, mut slab, mut eval_scratch)
+    let (quad_nodes, run_nodes) = layout_node_sources(slab.v.decl, mut slab.shown, spec.theme)
     let bytes = slab.v.decl.bytes.view_of()
     let beat_q = std.json.encode(active_beat_name(scene.tl.beats.view_of(), t_ns))
     let tc_q = std.json.encode(format_timecode(t_ns))
     let title_q = std.json.encode(scene.title)
+
+    let tag_accs: Vec<TagBoundsAcc> = Vec.with_capacity(stage.tags.len())
+    for _ in 0..stage.tags.len() { tag_accs.push(TagBoundsAcc {}) }
 
     let out = "{\"title\":$title_q,\"time_ns\":$t_ns,\"timecode\":$tc_q,\"frame\":$frame,\"beat\":$beat_q,"
     out.push("\"viewport\":{\"w\":${finite_f32(vw)},\"h\":${finite_f32(vh)},\"width_px\":${spec.width_px.to_u64()},")
@@ -214,29 +432,45 @@ pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
         let rw = ra[2]
         let rh = ra[3]
         if !(rw > 0.0 && rh > 0.0) { continue }
-        let ca = std.simd.f32x4.to_array(tr.clip)
-        let has_clip = !(ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0)
-        let vx0 = if has_clip { std.num.max<f32>(rx, ca[0]) } else { rx }
-        let vy0 = if has_clip { std.num.max<f32>(ry, ca[1]) } else { ry }
-        let vw_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(rx + rw, ca[0] + ca[2]) - vx0) } else { rw }
-        let vh_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(ry + rh, ca[1] + ca[3]) - vy0) } else { rh }
+        let (has_clip, cx, cy, cw, ch) = unpack_clip_opt(resolve_run_clip(tr, fb.clips.view_of()))
+        let vx0 = if has_clip { std.num.max<f32>(rx, cx) } else { rx }
+        let vy0 = if has_clip { std.num.max<f32>(ry, cy) } else { ry }
+        let vw_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(rx + rw, cx + cw) - vx0) } else { rw }
+        let vh_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(ry + rh, cy + ch) - vy0) } else { rh }
         if !(vw_vis > 0.0 && vh_vis > 0.0) { continue }
 
         if !first_run { out.push(",") }
         first_run = false
         let txt_q = std.json.encode(decode_run_text(bytes, tr.byte_off, tr.byte_len))
-        let clip_s = if has_clip { fmt_rect_json(ca[0], ca[1], ca[2], ca[3]) } else { "null" }
+        let clip_s = if has_clip { fmt_rect_json(cx, cy, cw, ch) } else { "null" }
         let alpha = finite_f32(a_u8.to_f32() / 255.0)
         let size_pt = finite_f32(tr.size_milli.to_f32() / 16.0)
         let overlay_s = if (tr.align & 128u8) != 0u8 { "true" } else { "false" }
         let align_val = (tr.align & 3u8).to_u64()
-        let source = if i < sources.runs.len() {
-            layout_source_json(sources.runs[i].clip, slab.shown, stage.layers)
-        } else { "\"id\":null" }
-        out.push("{\"index\":$i,$source,\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
+        let node_opt: Option<u64> = if i < run_nodes.len() && run_nodes[i] < slab.shown.id.len() {
+            .Some(run_nodes[i])
+        } else { .None }
+        let layer_opt: Option<u64> = match node_opt {
+            .Some(n) => bloodshot.gpu.layer_of_node(stage.layers.view_of(), n)
+            .None => .None
+        }
+        let source = format_source_json(node_opt, layer_opt, slab.shown)
+        let eff_size_pt = finite_f32(size_pt * layer_scale_factor(stage.layers.view_of(), layer_opt))
+        let tags_s = format_node_tags_json(node_opt, stage.tags.view_of())
+        let mapped_full = map_rect_for_layer(ui.Rect.new(rx, ry, rw, rh), stage.layers.view_of(), layer_opt)
+        let mapped_vis = map_rect_for_layer(ui.Rect.new(vx0, vy0, vw_vis, vh_vis), stage.layers.view_of(), layer_opt)
+        let fits = if has_clip {
+            rx >= cx - 0.5 && ry >= cy - 0.5 && rx + rw <= cx + cw + 0.5 && ry + rh <= cy + ch + 0.5
+        } else {
+            mapped_full.x >= -0.5 && mapped_full.y >= -0.5 && mapped_full.x + mapped_full.w <= vw + 0.5 && mapped_full.y + mapped_full.h <= vh + 0.5
+        }
+        record_node_tags(node_opt, stage.tags.view_of(), mut tag_accs, mapped_full, mapped_vis, true)
+
+        out.push("{\"index\":$i,$source,$tags_s,\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
         out.push("\"visible_rect\":${fmt_rect_json(vx0, vy0, vw_vis, vh_vis)},")
         out.push("\"margins\":${fmt_margins_json(vx0, vy0, vw_vis, vh_vis, vw, vh)},\"alpha\":$alpha,")
         out.push("\"rgba\":[${tr.rgba[0]},${tr.rgba[1]},${tr.rgba[2]},$a_u8],\"size_pt\":$size_pt,")
+        out.push("\"effective_size_pt\":$eff_size_pt,\"fits\":$fits,")
         out.push("\"face\":${tr.face},\"align\":$align_val,\"loose\":${finite_f32(tr.loose)},\"overlay\":$overlay_s}")
     }
     out.push("],")
@@ -258,43 +492,83 @@ pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
         if sa > alpha { alpha = sa }
         if !(alpha > 0.001) { continue }
 
-        let ca = std.simd.f32x4.to_array(q.clip)
-        let has_clip = !(ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0)
-        let vx0 = if has_clip { std.num.max<f32>(qx, ca[0]) } else { qx }
-        let vy0 = if has_clip { std.num.max<f32>(qy, ca[1]) } else { qy }
-        let vw_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(qx + qw, ca[0] + ca[2]) - vx0) } else { qw }
-        let vh_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(qy + qh, ca[1] + ca[3]) - vy0) } else { qh }
+        let (has_clip, cx, cy, cw, ch) = unpack_clip_opt(resolve_quad_clip(q, fb.clips.view_of()))
+        let vx0 = if has_clip { std.num.max<f32>(qx, cx) } else { qx }
+        let vy0 = if has_clip { std.num.max<f32>(qy, cy) } else { qy }
+        let vw_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(qx + qw, cx + cw) - vx0) } else { qw }
+        let vh_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(qy + qh, cy + ch) - vy0) } else { qh }
         if !(vw_vis > 0.0 && vh_vis > 0.0) { continue }
 
         if !first_box { out.push(",") }
         first_box = false
-        let clip_s = if has_clip { fmt_rect_json(ca[0], ca[1], ca[2], ca[3]) } else { "null" }
+        let clip_s = if has_clip { fmt_rect_json(cx, cy, cw, ch) } else { "null" }
         let rad = finite_f32(std.simd.f16x4.to_array(q.radii)[0].to_f32())
         let overlay_s = if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 { "true" } else { "false" }
         let kind_q = std.json.encode(quad_kind_name(q.kind))
-        let source = layout_box_source_json(i, sources, slab.shown, stage)
-        out.push("{\"index\":$i,$source,\"kind\":$kind_q,\"flags\":${q.flags},\"overlay\":$overlay_s,")
+        let (node_opt, layer_opt) = box_node_and_layer(i, quad_nodes.view_of(), slab.shown, stage)
+        let source = format_source_json(node_opt, layer_opt, slab.shown)
+        let tags_s = format_node_tags_json(node_opt, stage.tags.view_of())
+        let mapped_full = map_rect_for_layer(ui.Rect.new(qx, qy, qw, qh), stage.layers.view_of(), layer_opt)
+        let mapped_vis = map_rect_for_layer(ui.Rect.new(vx0, vy0, vw_vis, vh_vis), stage.layers.view_of(), layer_opt)
+        record_node_tags(node_opt, stage.tags.view_of(), mut tag_accs, mapped_full, mapped_vis, false)
+
+        out.push("{\"index\":$i,$source,$tags_s,\"kind\":$kind_q,\"flags\":${q.flags},\"overlay\":$overlay_s,")
         out.push("\"rect\":${fmt_rect_json(qx, qy, qw, qh)},\"clip\":$clip_s,")
         out.push("\"visible_rect\":${fmt_rect_json(vx0, vy0, vw_vis, vh_vis)},")
         out.push("\"margins\":${fmt_margins_json(vx0, vy0, vw_vis, vh_vis, vw, vh)},\"alpha\":${finite_f32(alpha)},")
         out.push("\"fill_alpha\":${finite_f32(fa)},\"border_alpha\":${finite_f32(ba)},\"radius\":$rad}")
     }
-    out.push("]}")
+    out.push("]")
+    append_views_json(mut out, stage.tags.view_of(), tag_accs.view_of())
+    out.push("}")
     out
 }
 
-/// Evaluates `scene` purely on CPU at `t_ns` and formats a compact human-readable layout table.
-priv fn dump_layout_text<Rig: Painter, T: ui.engine.TextSystem>(
+/// Evaluates `scene` at `t_ns` on CPU. Run and box rects remain the original layout stream
+/// (after the vector camera, before layer and lens compositing); `layer` indexes `layers` if set,
+/// and `views` reports post-layer-transform union bounds per semantic `Stage.tag_begin` group.
+pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
     scene: Scene<Rig>,
     spec: CanvasSpec,
     t_ns: u64,
     text: T,
 ) -> str {
-    let vw = spec.logical_w()
-    let vh = spec.logical_h()
     let frame = ns_to_frame(t_ns, spec.fps)
     let (stage, slab, eval_scratch, fb) = EvalHarness.for_spec(scene.tl, spec).split()
     eval_scene_frame_into(scene, frame, t_ns, text, mut stage, mut slab, mut eval_scratch, mut fb)
+    dump_evaluated_frame_json(scene, spec, t_ns, frame, stage, mut slab, mut eval_scratch, fb)
+}
+
+/// Evaluates `scene` across multiple timestamps in one harness pass, emitting a single JSON object
+/// `{"title": ..., "frames": [...]}` with zero per-frame startup overhead.
+pub fn dump_layout_many_json<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    times_ns: [u64],
+    text: T,
+) -> str {
+    let (stage, slab, eval_scratch, fb) = EvalHarness.for_spec(scene.tl, spec).split()
+    let out = "{\"title\":${std.json.encode(scene.title)},\"frames\":["
+    for ti in 0..times_ns.len {
+        if ti > 0 { out.push(",") }
+        let t_ns = times_ns[ti]
+        let frame = ns_to_frame(t_ns, spec.fps)
+        eval_scene_frame_into(scene, frame, t_ns, text, mut stage, mut slab, mut eval_scratch, mut fb)
+        out.push(dump_evaluated_frame_json(scene, spec, t_ns, frame, stage, mut slab, mut eval_scratch, fb))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn dump_evaluated_frame_text(
+    spec: CanvasSpec,
+    t_ns: u64,
+    frame: u64,
+    slab: ui.engine.Frame<PreviewMsg>,
+    fb: ui.engine.FrameBuffers,
+) -> str {
+    let vw = spec.logical_w()
+    let vh = spec.logical_h()
     let bytes = slab.v.decl.bytes.view_of()
     let out = "layout @ ${format_timecode(t_ns)} (F$frame, viewport ${finite_f32(vw)}x${finite_f32(vh)} pt, ${fb.runs.len()} runs, ${fb.quads.len()} boxes)"
     for i in 0..fb.runs.len() {
@@ -315,6 +589,37 @@ priv fn dump_layout_text<Rig: Painter, T: ui.engine.TextSystem>(
         out.push("${finite_f32(qa[2])}x${finite_f32(qa[3])}) a=${finite_f32(fa)}")
     }
     out
+}
+
+priv fn dump_layout_many_text<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    times_ns: [u64],
+    text: T,
+) -> str {
+    let (stage, slab, eval_scratch, fb) = EvalHarness.for_spec(scene.tl, spec).split()
+    let out = ""
+    for ti in 0..times_ns.len {
+        if ti > 0 { out.push("\n") }
+        let t_ns = times_ns[ti]
+        let frame = ns_to_frame(t_ns, spec.fps)
+        eval_scene_frame_into(scene, frame, t_ns, text, mut stage, mut slab, mut eval_scratch, mut fb)
+        out.push(dump_evaluated_frame_text(spec, t_ns, frame, slab, fb))
+    }
+    out
+}
+
+/// Evaluates `scene` purely on CPU at `t_ns` and formats a compact human-readable layout table.
+priv fn dump_layout_text<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    t_ns: u64,
+    text: T,
+) -> str {
+    let frame = ns_to_frame(t_ns, spec.fps)
+    let (stage, slab, eval_scratch, fb) = EvalHarness.for_spec(scene.tl, spec).split()
+    eval_scene_frame_into(scene, frame, t_ns, text, mut stage, mut slab, mut eval_scratch, mut fb)
+    dump_evaluated_frame_text(spec, t_ns, frame, slab, fb)
 }
 
 /// Slugifies a beat name (`"01  Dictate"` -> `"dictate"`, `"Hero Reveal"` -> `"hero_reveal"`)

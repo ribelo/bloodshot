@@ -42,9 +42,202 @@ test "bloodshot.runner: stateless adaptive probe and pure CPU dump_layout_json" 
         assert js.contains("\"boxes\":[")
         assert js.contains("Hello \\\"JSON\\\"")
         assert js.contains("\"margins\":{")
+        assert js.contains("\"views\":[]")
+        assert js.contains("\"effective_size_pt\":")
+        assert js.contains("\"fits\":true")
         true
     } catch { Error { .. } => false }
     assert ok_scene
+}
+
+@derive(Copy)
+priv struct SemanticTagTestRig {}
+
+impl Painter for SemanticTagTestRig {
+    fn draw(_rig: SemanticTagTestRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let white = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+        // Clipped off-frame panel before tagged content: under zoomed/panned CameraRig its
+        // post-camera clip becomes empty, discriminating pre-camera source mapping vs post-camera drift.
+        let off_p = place(mut v, "off_p", 10.0, 10.0, 40.0, 40.0)
+        let off_clip = v.open_stack("off_clip", ui.Box {
+            style: v.style(ui.Style { clip_children: true })
+            w: ui.Sizing.Fixed { pt: 40.0 }
+            h: ui.Sizing.Fixed { pt: 40.0 }
+        })
+        let off_box = v.open_stack("off_box", ui.Box {
+            style: v.style(ui.Style { bg: .Some(white) })
+            w: ui.Sizing.Fixed { pt: 20.0 }
+            h: ui.Sizing.Fixed { pt: 20.0 }
+        })
+        v.end(move off_box)
+        v.end(move off_clip)
+        v.end(move off_p)
+
+        // Tagged group using paint_rect (one visible + one out-of-clip culled) and paint_text
+        // inside a clip_children group BEFORE actor:hero, verifying 1:1 mapping for paint marks.
+        stage.tag_begin(v, "prop:paint_card")
+        let pc_p = place(mut v, "pc_p", 260.0, 200.0, 80.0, 40.0)
+        let pc_g = v.open_stack("pc_g", ui.Box {
+            style: v.style(ui.Style { clip_children: true })
+            w: ui.Sizing.Fixed { pt: 80.0 }
+            h: ui.Sizing.Fixed { pt: 40.0 }
+        })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0, 4.0, 30.0, 20.0), fill: white })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(500.0, 500.0, 20.0, 20.0), fill: white })
+        let _ = v.paint_text("Paint", ui.PaintText {
+            at: ui.Rect.new(4.0, 4.0, 60.0, 18.0)
+            color: white
+            font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        })
+        v.end(move pc_g)
+        v.end(move pc_p)
+        stage.tag_end(v)
+
+        // Layer scales 2x about (100, 100) and shifts (+50, +20).
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(100.0, 100.0).scaled(2.0).moved(50.0, 20.0))
+        stage.tag_begin(v, "actor:hero")
+        let _ = draw_panel(mut v, "body", ui.Rect.new(100.0, 100.0, 60.0, 80.0), 0.0, white, white, 0.0, 0.0)
+        // Empty tag_begin + tag_end inside parent must not close actor:hero early.
+        stage.tag_begin(v, "")
+        stage.tag_end(v)
+        stage.tag_begin(v, "eye:hero")
+        let _ = draw_panel(mut v, "eye", ui.Rect.new(120.0, 115.0, 10.0, 8.0), 0.0, white, white, 0.0, 0.0)
+        stage.tag_end(v)
+        draw_text_spec(mut v, mut stage, "lbl", "Hero", TextSpec { x: 105.0, y: 150.0, size_pt: 12.0, ink: white, ..TextSpec {} })
+        stage.tag_end(v)
+        stage.layer_end(v)
+
+        // Frame-varying semantic group: rounded clipped caption at t < 500ms (exercises RUN_CLIP_INDEX),
+        // replaced by hud:later at t >= 500ms (proves multi-frame dump does not leak tags/views).
+        if sample.t_ns < ms(500) {
+            stage.tag_begin(v, "caption:0")
+            let cg = place(mut v, "cap_p", 20.0, 400.0, 10.0, 24.0)
+            let clip_box = v.open_stack("cap_clip", ui.Box {
+                style: v.style(ui.Style { clip_children: true, radius: 6.0 })
+                w: ui.Sizing.Fixed { pt: 10.0 }
+                h: ui.Sizing.Fixed { pt: 24.0 }
+            })
+            let txt_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_REGULAR), color: .Some(white) })
+            v.text_box("cap_t", "Overflowing caption text", ui.Sizing.Fixed { pt: 220.0 }, ui.Sizing.Fixed { pt: 22.0 }, txt_st)
+            v.end(move clip_box)
+            v.end(move cg)
+            stage.tag_end(v)
+        } else {
+            stage.tag_begin(v, "hud:later")
+            draw_text_spec(mut v, mut stage, "later_lbl", "Later", TextSpec { x: 40.0, y: 40.0, size_pt: 16.0, ink: white, ..TextSpec {} })
+            stage.tag_end(v)
+        }
+        v.end(move root)
+    }
+}
+
+test "bloodshot.runner: semantic Stage tags, paint marks, rounded clip-index, non-identity camera, and multi-frame dump" {
+    let spec = CanvasSpec.hd1080p60()
+    let tb = Timeline.new()
+    let cam_x = tb.track("cx", 520.0)
+    let cam_y = tb.track("cy", 300.0)
+    let cam_z = tb.track("cz", 1.5)
+    let cam_zero = tb.track("c0", 0.0)
+    let tl = tb.compile()?
+    let scene = Scene {
+        title: "Semantic Tag Test"
+        spec
+        duration_ns: ms(1000)
+        rig: SemanticTagTestRig {}
+        camera: .None
+        tl: tl.clone()
+        audio: []
+        auto_glide: false
+    }
+    let js = dump_layout_json(scene, spec, ms(0), SfText {})
+    let doc = std.json.Value.parse_bytes(std.bytes.of_str(js))?
+    let .Some(views) = doc.get_view("views") else { assert false }
+    assert views.len() == 4
+
+    // prop:paint_card captures the visible paint_rect (1 box, culled one excluded) and paint_text (1 run).
+    let .Some(pcard) = views.at_view(0) else { assert false }
+    assert pcard.get_view("name") is .Some(pn) && pn.as_str() == .Some("prop:paint_card")
+    assert pcard.get_view("box_count") is .Some(pbc) && pbc.as_u64() == .Some(1)
+    assert pcard.get_view("run_count") is .Some(prc) && prc.as_u64() == .Some(1)
+
+    // actor:hero stays open past the empty tag_begin("")/tag_end() and wraps body + eye + label.
+    let .Some(actor) = views.at_view(1) else { assert false }
+    assert actor.get_view("name") is .Some(an) && an.as_str() == .Some("actor:hero")
+    assert actor.get_view("box_count") is .Some(bc) && bc.as_u64() == .Some(2)
+    assert actor.get_view("run_count") is .Some(rc) && rc.as_u64() == .Some(1)
+    assert actor.get_view("primitive_count") is .Some(pc) && pc.as_u64() == .Some(3)
+    let .Some(ab) = actor.get_view("bounds") else { assert false }
+    assert ab.get_view("x") is .Some(ax) && ax.as_f64() is .Some(axv) && (axv - 150.0).abs() < 0.5
+    assert ab.get_view("y") is .Some(ay) && ay.as_f64() is .Some(ayv) && (ayv - 120.0).abs() < 0.5
+
+    // eye:hero sits strictly inside actor:hero post-layer-transform.
+    let .Some(eye) = views.at_view(2) else { assert false }
+    assert eye.get_view("name") is .Some(en) && en.as_str() == .Some("eye:hero")
+    assert eye.get_view("box_count") is .Some(ebc) && ebc.as_u64() == .Some(1)
+    let .Some(eb) = eye.get_view("bounds") else { assert false }
+    assert eb.get_view("x") is .Some(ex) && ex.as_f64() is .Some(exv) && (exv - 190.0).abs() < 0.5
+    assert eb.get_view("w") is .Some(ew) && ew.as_f64() is .Some(ewv) && (ewv - 20.0).abs() < 0.5
+
+    // Rounded clip (RUN_CLIP_INDEX) resolves to exact 10x24 clip box and fits:false on caption:0.
+    let .Some(runs) = doc.get_view("runs") else { assert false }
+    assert runs.len() == 3
+    let .Some(cap_run) = runs.at_view(2) else { assert false }
+    assert cap_run.get_view("fits") is .Some(fv) && fv.as_bool() == .Some(false)
+    let .Some(cap_clip) = cap_run.get_view("clip") else { assert false }
+    assert cap_clip.get_view("w") is .Some(cwv) && cwv.as_f64() is .Some(cw) && (cw - 10.0).abs() < 0.5
+    assert cap_clip.get_view("h") is .Some(chv) && chv.as_f64() is .Some(ch) && (ch - 24.0).abs() < 0.5
+
+    assert js.contains("\"tags\":[\"prop:paint_card\"]")
+    assert js.contains("\"tags\":[\"actor:hero\"]")
+    assert js.contains("\"tags\":[\"actor:hero\",\"eye:hero\"]")
+    assert js.contains("\"effective_size_pt\":24")
+    assert js.contains("\"tags\":[\"caption:0\"]")
+
+    // Non-identity CameraRig regression: clipped off-frame sibling (`off_box` inside `off_clip`)
+    // gets empty post-camera clip, proving pre-camera source mapping prevents index drift.
+    let cam_scene = Scene {
+        title: "Camera Semantic Tag Test"
+        spec
+        duration_ns: ms(1000)
+        rig: SemanticTagTestRig {}
+        camera: .Some(CameraRig {
+            x: cam_x, y: cam_y, zoom: cam_z, vignette: cam_zero, shake_trauma: cam_zero,
+            vw_pt: spec.logical_w(), vh_pt: spec.logical_h(),
+        })
+        tl
+        audio: []
+        auto_glide: false
+    }
+    let cam_js = dump_layout_json(cam_scene, spec, ms(0), SfText {})
+    let cam_doc = std.json.Value.parse_bytes(std.bytes.of_str(cam_js))?
+    let .Some(cam_views) = cam_doc.get_view("views") else { assert false }
+    assert cam_views.len() == 4
+    let .Some(cam_pc) = cam_views.at_view(0) else { assert false }
+    assert cam_pc.get_view("box_count") is .Some(cpbc) && cpbc.as_u64() == .Some(1)
+    assert cam_pc.get_view("run_count") is .Some(cprc) && cprc.as_u64() == .Some(1)
+    let .Some(cam_actor) = cam_views.at_view(1) else { assert false }
+    assert cam_actor.get_view("box_count") is .Some(cbc) && cbc.as_u64() == .Some(2)
+    assert cam_actor.get_view("run_count") is .Some(crc) && crc.as_u64() == .Some(1)
+    let .Some(cam_eye) = cam_views.at_view(2) else { assert false }
+    assert cam_eye.get_view("box_count") is .Some(cebc) && cebc.as_u64() == .Some(1)
+
+    // Multi-frame JSON and text dumps evaluate distinct timestamps with zero state leakage.
+    let many_js = dump_layout_many_json(scene, spec, [ms(0), ms(500)], SfText {})
+    let many_doc = std.json.Value.parse_bytes(std.bytes.of_str(many_js))?
+    let .Some(frames) = many_doc.get_view("frames") else { assert false }
+    assert frames.len() == 2
+    let .Some(f0) = frames.at_view(0) else { assert false }
+    let .Some(f1) = frames.at_view(1) else { assert false }
+    assert f0.get_view("time_ns") is .Some(t0) && t0.as_u64() == .Some(0)
+    assert f1.get_view("time_ns") is .Some(t1) && t1.as_u64() == .Some(ms(500))
+    let .Some(f0_views) = f0.get_view("views") else { assert false }
+    let .Some(f1_views) = f1.get_view("views") else { assert false }
+    assert f0_views.at_view(3) is .Some(v03) && v03.get_view("name") is .Some(n03) && n03.as_str() == .Some("caption:0")
+    assert f1_views.at_view(3) is .Some(v13) && v13.get_view("name") is .Some(n13) && n13.as_str() == .Some("hud:later")
+
+    let many_txt = dump_layout_many_text(scene, spec, [ms(0), ms(500)], SfText {})
+    assert many_txt.contains("F0") && many_txt.contains("F30") && many_txt.contains("\"Later\"")
 }
 
 priv fn pv_test_send(mut st: PreviewKeyState, e: ui.engine.HostEvent) -> PreviewKeyAction {

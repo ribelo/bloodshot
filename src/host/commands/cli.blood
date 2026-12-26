@@ -325,6 +325,22 @@ priv fn run_cli_render<Rig: Painter>(
     println_out(rendered_msg)?
 }
 
+/// Parses one or more comma-separated timestamps for `--dump-layout`, rejecting empty entries.
+priv fn parse_dump_layout_times(raw: str, fps: Fps) -> Vec<u64> fails { Error } {
+    let times: Vec<u64> = []
+    let start = 0u64
+    for i in 0..(raw.len + 1) {
+        if i < raw.len && raw.byte(i) != ',' { continue }
+        let tok = raw[start..i].trim()
+        if tok.len == 0 {
+            fail err(ErrorKind.Cli, "missing timestamp in --dump-layout '$raw'")
+        }
+        times.push(parse_time_ns(tok, fps)?)
+        start = i + 1
+    }
+    times
+}
+
 /// Dispatch a scene after its film-specific controls have been resolved.
 pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host, TextHost
@@ -365,11 +381,20 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         apply_cli_spec_overrides(mut opts_cli, scene.duration_ns, is_crop, mut spec, mut blur)?
 
         if opts_cli.dump_layout is .Some(dl_raw) && dl_raw.len > 0 {
-            let t_ns = parse_time_ns(dl_raw, spec.fps)?
-            if opts_cli.json {
-                println_out(dump_layout_json(scene, spec, t_ns, SfText {}))?
+            if dl_raw.contains(",") {
+                let times = parse_dump_layout_times(dl_raw, spec.fps)?
+                if opts_cli.json {
+                    println_out(dump_layout_many_json(scene, spec, times.view_of(), SfText {}))?
+                } else {
+                    println_out(dump_layout_many_text(scene, spec, times.view_of(), SfText {}))?
+                }
             } else {
-                println_out(dump_layout_text(scene, spec, t_ns, SfText {}))?
+                let t_ns = parse_time_ns(dl_raw, spec.fps)?
+                if opts_cli.json {
+                    println_out(dump_layout_json(scene, spec, t_ns, SfText {}))?
+                } else {
+                    println_out(dump_layout_text(scene, spec, t_ns, SfText {}))?
+                }
             }
             return 0u8
         }
@@ -653,4 +678,17 @@ test "bloodshot.runner: resolve_preset preserves shutter_kernel and no_dither ac
     let rm = resolve_preset(base, trap, .Some("master"), false, false, false)?
     assert rm.blur.kernel is ShutterKernel.Trapezoid && !rm.blur.dither
     assert rm.blur.mode == ShutterMode.Fixed { samples: SubSamples(8u8) }
+}
+
+test "bloodshot.runner: parse_dump_layout_times parses comma lists and rejects empty entries" {
+    let fps = Fps(60u32)
+    let ts = parse_dump_layout_times("f0, 500ms, f60", fps)?
+    assert ts.len() == 3 && ts[0] == 0 && ts[1] == ms(500) && ts[2] == frame_to_ns(60, fps)
+    for bad in ["f0,,f1", "f0,", ",f1", ""] {
+        let rejected = try { let _ = parse_dump_layout_times(bad, fps)?; false } catch {
+            Error { kind: ErrorKind.Cli, .. } => true
+            e => fail e
+        }
+        assert rejected
+    }
 }

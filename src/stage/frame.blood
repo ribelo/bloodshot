@@ -15,6 +15,15 @@ pub const STAGE_MAX_IMAGES: u64 = 64
 pub const STAGE_MAX_GLIDES: u64 = 96
 /// Maximum queued `Stage.mask_last` text-to-box clip entries per frame; overflow increments `Stage.dropped`.
 pub const STAGE_MAX_MASKS: u64 = 64
+/// Maximum semantic tag spans declared per frame (`Stage.tag_begin`); overflow increments `Stage.dropped`.
+pub const STAGE_MAX_TAGS: u64 = 128
+
+/// Named semantic group span over slab nodes `[node_lo, node_hi)` emitted in `--dump-layout --json`.
+pub struct SemanticTag {
+    pub name: str
+    pub node_lo: u64
+    pub node_hi: u64
+}
 
 /// Mutable per-frame overlay collector lent to `Scene.draw` (reused across frames for 0 warm allocs).
 pub struct Stage {
@@ -89,6 +98,10 @@ pub struct Stage {
     pub bleeds: Vec<Bleed>
     /// True between `bleed_begin` and `bleed_end`.
     pub bleed_open: bool
+    /// Semantic group spans declared this frame for `--dump-layout --json` introspection.
+    pub tags: Vec<SemanticTag>
+    /// Open nested tag indices pushed by `tag_begin` and closed by `tag_end`.
+    priv tag_stack: Vec<u64>
     pub particle_queue: ParticleQueue
     pub puppets: PuppetQueue
 }
@@ -139,6 +152,8 @@ pub fn Stage.for_spec(move tl: CompiledTimeline, spec: CanvasSpec) -> Stage {
         cinema: bloodshot.gpu.CinemaGrade.none()
         bleeds: Vec.with_capacity(BLEED_MAX)
         bleed_open: false
+        tags: Vec.with_capacity(STAGE_MAX_TAGS)
+        tag_stack: Vec.with_capacity(16)
         particle_queue: ParticleQueue.new()
         puppets: PuppetQueue { solved: std.buf.new<RigPoint>() }
     }
@@ -183,6 +198,8 @@ pub fn Stage.begin(mut st: Stage) {
     st.cinema = bloodshot.gpu.CinemaGrade.none()
     st.bleeds.clear()
     st.bleed_open = false
+    st.tags.clear()
+    st.tag_stack.clear()
     st.particle_queue.clear()
     st.puppets.clear()
 }
@@ -255,6 +272,46 @@ pub fn Stage.layer_seal(mut st: Stage, nodes: u64) {
         image_hi: st.images.len()
         shader_hi: st.shaders.len()
         ..l
+    }
+}
+
+priv const TAG_STACK_SKIP: u64 = std.u64.MAX
+
+/// Opens a named semantic tag span (e.g. `"actor:hero"`, `"eye:hero"`, `"caption:0"`, `"hud:bar"`)
+/// covering every slab node declared until the matching `Stage.tag_end`. Tags may nest arbitrarily;
+/// empty names or spans past `STAGE_MAX_TAGS` push a skipped-frame sentinel so the matching
+/// `Stage.tag_end` never closes an enclosing parent tag.
+pub fn Stage.tag_begin(mut st: Stage, v: ui.View<PreviewMsg>, name: str) {
+    if name.len == 0 {
+        st.tag_stack.push(TAG_STACK_SKIP)
+        return
+    }
+    if st.tags.len() >= STAGE_MAX_TAGS {
+        st.dropped += 1
+        st.tag_stack.push(TAG_STACK_SKIP)
+        return
+    }
+    let at = v.decl.len()
+    let idx = st.tags.len()
+    st.tags.push(SemanticTag { name: name.clone(), node_lo: at, node_hi: at })
+    st.tag_stack.push(idx)
+}
+
+/// Closes the most recently opened semantic tag span at the current slab node count.
+pub fn Stage.tag_end(mut st: Stage, v: ui.View<PreviewMsg>) {
+    let idx = try { st.tag_stack.pop()? } catch { std.NotFound { .. } => return }
+    if idx < st.tags.len() {
+        st.tags[idx].node_hi = v.decl.len()
+    }
+}
+
+/// Seals any semantic tags still open at the end of `Painter.draw` to `nodes`.
+pub fn Stage.tag_seal_all(mut st: Stage, nodes: u64) {
+    while st.tag_stack.len() > 0 {
+        let idx = try { st.tag_stack.pop()? } catch { std.NotFound { .. } => break }
+        if idx < st.tags.len() {
+            st.tags[idx].node_hi = nodes
+        }
     }
 }
 
