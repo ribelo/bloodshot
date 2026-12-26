@@ -1,0 +1,220 @@
+/// Pure-Blood unit tests for word-timed caption chunking, active-frame lookup, SRT/VTT export,
+/// and `Stage` caption drawing.
+namespace bloodshot
+
+priv struct CaptionTestPainter {
+    chunks: Vec<CaptionChunk>
+    opts: CaptionChunkOptions
+    style: CaptionStyle = CaptionStyle {}
+}
+
+impl Painter for CaptionTestPainter {
+    fn draw(p: CaptionTestPainter, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        if caption_at(p.chunks.view_of(), sample.t_ns, p.opts) is .Some(active) {
+            draw_caption(mut v, mut stage, "caption_0", active, p.style)
+        }
+        v.end(move root)
+    }
+}
+
+test "stage.captions: prevents hanging single-letter Polish words and respects strict max_chars_per_line" {
+    let words: [CaptionWord; 5] = [
+        CaptionWord { text: "Szybki", start_ns: ms(0), end_ns: ms(300) },
+        CaptionWord { text: "test", start_ns: ms(300), end_ns: ms(550) },
+        CaptionWord { text: "i", start_ns: ms(550), end_ns: ms(620) },
+        CaptionWord { text: "czysty", start_ns: ms(620), end_ns: ms(950) },
+        CaptionWord { text: "dźwięk", start_ns: ms(950), end_ns: ms(1300) },
+    ]
+    let opts = CaptionChunkOptions { max_chars_per_line: 16u32, max_lines: 2u32, ..CaptionChunkOptions {} }
+    let chunks = group_caption_chunks(words, opts)
+    assert chunks.len() == 1
+    assert chunks[0].lines.len() == 2
+    assert chunks[0].lines[0] == "Szybki test"
+    assert chunks[0].lines[1] == "i czysty dźwięk"
+    assert chunks[0].line_word_counts[0] == 2 && chunks[0].line_word_counts[1] == 3
+
+    // Regression: total length 26 <= 32, yet no 2-line split fits within 16 chars/line;
+    // chunker must split before overflowing any multi-word line.
+    let tight: [CaptionWord; 3] = [
+        CaptionWord { text: "a", start_ns: ms(0), end_ns: ms(200) },
+        CaptionWord { text: "abcdefghijklmno", start_ns: ms(200), end_ns: ms(500) },
+        CaptionWord { text: "abcdefgh", start_ns: ms(500), end_ns: ms(800) },
+    ]
+    let tight_chunks = group_caption_chunks(tight, opts)
+    assert tight_chunks.len() == 2
+    for ci in 0..tight_chunks.len() {
+        for li in 0..tight_chunks[ci].lines.len() {
+            assert count_chars(tight_chunks[ci].lines[li]) <= 16
+        }
+    }
+
+    // max_lines == 1 forces single-line chunks; max_lines == 3 wraps into 3 balanced lines.
+    let one_line = group_caption_chunks(words, CaptionChunkOptions { max_chars_per_line: 12u32, max_lines: 1u32, ..CaptionChunkOptions {} })
+    assert one_line.len() >= 3
+    for ci in 0..one_line.len() { assert one_line[ci].lines.len() == 1 && count_chars(one_line[ci].lines[0]) <= 12 }
+
+    let three_line = group_caption_chunks(words, CaptionChunkOptions { max_chars_per_line: 12u32, max_lines: 3u32, ..CaptionChunkOptions {} })
+    assert three_line.len() == 1 && three_line[0].lines.len() == 3
+    for li in 0..three_line[0].lines.len() { assert count_chars(three_line[0].lines[li]) <= 12 }
+}
+
+test "stage.captions: isolates speaker, hard-punct, pause breaks, and German/Polish uppercase" {
+    let base_opts = CaptionChunkOptions { max_chars_per_line: 40u32, max_lines: 2u32, max_gap_ns: ms(700), ..CaptionChunkOptions {} }
+
+    // 1. Speaker switch alone (no punct, 10 ms gap).
+    let spk_words: [CaptionWord; 2] = [
+        CaptionWord { text: "One", start_ns: ms(0), end_ns: ms(200), speaker: "Ania" },
+        CaptionWord { text: "two", start_ns: ms(210), end_ns: ms(400), speaker: "Jan" },
+    ]
+    let spk_chunks = group_caption_chunks(spk_words, base_opts)
+    assert spk_chunks.len() == 2 && spk_chunks[0].speaker == "Ania" && spk_chunks[1].speaker == "Jan"
+
+    // 2. Hard punctuation with trailing whitespace/newline alone (same speaker, 10 ms gap).
+    let punct_words: [CaptionWord; 2] = [
+        CaptionWord { text: "Done. \n", start_ns: ms(0), end_ns: ms(200), speaker: "Ania" },
+        CaptionWord { text: "Next", start_ns: ms(210), end_ns: ms(400), speaker: "Ania" },
+    ]
+    let punct_chunks = group_caption_chunks(punct_words, base_opts)
+    assert punct_chunks.len() == 2 && punct_chunks[0].lines[0] == "Done."
+
+    // 3. Silence pause > max_gap_ns alone (same speaker, no punct).
+    let gap_words: [CaptionWord; 2] = [
+        CaptionWord { text: "Wait", start_ns: ms(0), end_ns: ms(200), speaker: "Ania" },
+        CaptionWord { text: "now", start_ns: ms(1000), end_ns: ms(1200), speaker: "Ania" },
+    ]
+    let gap_chunks = group_caption_chunks(gap_words, base_opts)
+    assert gap_chunks.len() == 2
+
+    // 4. Polish diacritics + German ß -> SS uppercase and trailing punctuation strip.
+    let upper_words: [CaptionWord; 2] = [
+        CaptionWord { text: "Zażółć,", start_ns: ms(0), end_ns: ms(200) },
+        CaptionWord { text: "Straße!", start_ns: ms(220), end_ns: ms(450) },
+    ]
+    let upper_chunks = group_caption_chunks(
+        upper_words,
+        CaptionChunkOptions { uppercase: true, strip_punctuation: true, ..base_opts },
+    )
+    assert upper_chunks.len() == 1 && upper_chunks[0].lines[0] == "ZAŻÓŁĆ STRASSE"
+}
+
+test "stage.captions: early chunks below lead_ns never collapse and gaps/linger clear active_word_index" {
+    let early_words: [CaptionWord; 2] = [
+        CaptionWord { text: "First.", start_ns: ms(10), end_ns: ms(30) },
+        CaptionWord { text: "Second.", start_ns: ms(40), end_ns: ms(80) },
+    ]
+    let early_opts = CaptionChunkOptions { lead_ns: ms(66), linger_ns: ms(450), ..CaptionChunkOptions {} }
+    let early = group_caption_chunks(early_words, early_opts)
+    assert early.len() == 2
+
+    // Chunk 0 must stay visible across [0, 30ms) instead of collapsing to [0, 0).
+    let .Some(c0_lead) = caption_at(early.view_of(), ms(5), early_opts) else { assert false }
+    assert c0_lead.chunk_index == 0 && c0_lead.active_word_index is .None
+    let .Some(c0_word) = caption_at(early.view_of(), ms(15), early_opts) else { assert false }
+    assert c0_word.chunk_index == 0 && c0_word.active_word_index == .Some(0)
+
+    // Chunk 1 starts at 30ms (never cutting into chunk 0's spoken span) with 10ms lead-in.
+    let .Some(c1_lead) = caption_at(early.view_of(), ms(35), early_opts) else { assert false }
+    assert c1_lead.chunk_index == 1 && c1_lead.active_word_index is .None
+    let .Some(c1_word) = caption_at(early.view_of(), ms(50), early_opts) else { assert false }
+    assert c1_word.chunk_index == 1 && c1_word.active_word_index == .Some(0)
+    // Post-speech linger [80ms, 530ms): caption stays visible, active_word_index is .None.
+    let .Some(c1_linger) = caption_at(early.view_of(), ms(120), early_opts) else { assert false }
+    assert c1_linger.chunk_index == 1 && c1_linger.active_word_index is .None
+
+    // Inter-word gap within a chunk also clears active_word_index.
+    let spaced_words: [CaptionWord; 2] = [
+        CaptionWord { text: "Alpha", start_ns: ms(100), end_ns: ms(200) },
+        CaptionWord { text: "Beta", start_ns: ms(350), end_ns: ms(500) },
+    ]
+    let spaced = group_caption_chunks(spaced_words, early_opts)
+    assert spaced.len() == 1
+    let .Some(in_gap) = caption_at(spaced.view_of(), ms(250), early_opts) else { assert false }
+    assert in_gap.active_word_index is .None
+    let .Some(w1) = caption_at(spaced.view_of(), ms(400), early_opts) else { assert false }
+    assert w1.active_word_index == .Some(1)
+}
+
+test "stage.captions: sorts unsorted words, skips zero-duration cues with linger, and preserves UTF-8 in SRT/VTT" {
+    // Unsorted words + Polish/German multi-byte UTF-8 + embedded newline, cue arrow, and HTML chars.
+    let raw: [CaptionWord; 3] = [
+        CaptionWord { text: "Straße\n--> <tag>&żółć", start_ns: ms(1400), end_ns: ms(1900), speaker: "Łukasz<1>" },
+        CaptionWord { text: "Zażółć.", start_ns: ms(500), end_ns: ms(900), speaker: "Łukasz<1>" },
+        // Zero-duration point word MUST be skipped even with default positive linger_ns (450 ms).
+        CaptionWord { text: "Zero.", start_ns: ms(1000), end_ns: ms(1000), speaker: "Łukasz<1>" },
+    ]
+    let opts = CaptionChunkOptions { linger_ns: ms(450), ..CaptionChunkOptions {} }
+    let chunks = group_caption_chunks(raw, opts)
+    assert chunks.len() == 3
+
+    let srt = encode_captions_srt(chunks.view_of(), opts)
+    assert srt.contains("1\n00:00:00,500 --> 00:00:01,350\nŁukasz<1>: Zażółć.\n\n")
+    assert srt.contains("2\n00:00:01,400 --> 00:00:02,350\nŁukasz<1>: Straße -- > <tag>&żółć\n\n")
+    assert !srt.contains("\n3\n") && !srt.contains("Zero.")
+
+    let vtt = encode_captions_vtt(chunks.view_of(), opts)
+    assert vtt.starts_with("WEBVTT\n\n")
+    assert vtt.contains("00:00:00.500 --> 00:00:01.350\n<v Łukasz&lt;1&gt;>Zażółć.</v>\n\n")
+    assert vtt.contains("00:00:01.400 --> 00:00:02.350\n<v Łukasz&lt;1&gt;>Straße --&gt; &lt;tag&gt;&amp;żółć</v>\n\n")
+    assert !vtt.contains("Zero.")
+
+    // Soft-punctuation near-full break (>= 70% of budget) splits cleanly at comma without waiting for overflow.
+    let soft_words: [CaptionWord; 3] = [
+        CaptionWord { text: "abcdefghij", start_ns: ms(0), end_ns: ms(200) },
+        CaptionWord { text: "klmnopqrstuv,", start_ns: ms(210), end_ns: ms(450) },
+        CaptionWord { text: "next", start_ns: ms(460), end_ns: ms(700) },
+    ]
+    let soft_chunks = group_caption_chunks(
+        soft_words,
+        CaptionChunkOptions { max_chars_per_line: 16u32, max_lines: 2u32, ..CaptionChunkOptions {} },
+    )
+    assert soft_chunks.len() == 2 && soft_chunks[1].lines[0] == "next"
+}
+
+test "stage.captions: draw_caption aligns panel and runs on standard and narrow/short canvases" {
+    let words: [CaptionWord; 2] = [
+        CaptionWord { text: "Hello", start_ns: ms(0), end_ns: ms(400) },
+        CaptionWord { text: "world", start_ns: ms(400), end_ns: ms(900) },
+    ]
+    let opts = CaptionChunkOptions { lead_ns: 0, linger_ns: ms(200), ..CaptionChunkOptions {} }
+    let chunks = group_caption_chunks(words, opts)
+    let spec = CanvasSpec.hd1080p60()
+    let tl = Timeline.new()
+    let compiled = tl.compile()?
+    let scene = Scene<CaptionTestPainter> {
+        title: "caption_draw_test"
+        spec
+        duration_ns: ms(1200)
+        tl: compiled
+        rig: CaptionTestPainter { chunks: chunks.clone(), opts }
+        camera: .None
+        cuts: []
+        audio: []
+    }
+    let h = EvalHarness.for_spec(scene.tl, spec)
+    h.frame(scene, ms(500))
+    assert h.fb.quads.len() >= 1
+    assert h.fb.runs.len() == 2
+    assert h.fb.runs[0].rgba[0] == 255u8 && h.fb.runs[0].rgba[1] == 255u8 && h.fb.runs[0].rgba[2] == 255u8
+    assert h.fb.runs[1].rgba[0] == 255u8 && h.fb.runs[1].rgba[1] == 210u8 && h.fb.runs[1].rgba[2] == 63u8
+
+    // Narrow/short canvas where box_w > canvas.w and box_h > canvas.h: panel and runs stay aligned (>= 0).
+    let tiny_spec = spec.with_size_px(EvenPx(160u32), EvenPx(80u32))
+    let tiny_scene = Scene<CaptionTestPainter> {
+        title: "caption_tiny_test"
+        spec: tiny_spec
+        duration_ns: ms(1200)
+        tl: scene.tl
+        rig: CaptionTestPainter { chunks, opts, style: CaptionStyle { size_pt: 48.0, bottom_margin_pt: 20.0, ..CaptionStyle {} } }
+        camera: .None
+        cuts: []
+        audio: []
+    }
+    let h2 = EvalHarness.for_spec(tiny_scene.tl, tiny_spec)
+    h2.frame(tiny_scene, ms(500))
+    assert h2.fb.quads.len() >= 1 && h2.fb.runs.len() == 2
+    let qr = std.simd.f32x4.to_array(h2.fb.quads[0].rect)
+    let r0 = std.simd.f32x4.to_array(h2.fb.runs[0].rect)
+    assert qr[0] >= 0.0 && qr[1] >= 0.0
+    assert r0[0] >= qr[0] && r0[1] >= qr[1]
+}
