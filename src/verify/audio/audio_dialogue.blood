@@ -1,0 +1,476 @@
+/// Per-word and per-interval dialogue-over-bed SNR verification (`analyze_dialogue_snr`,
+/// `analyze_dialogue_stems`): measures broadband RMS and speech-intelligibility band
+/// (`1..4 kHz`) voice-vs-bed margins across timed intervals from separated stems, flagging
+/// silent windows (`voice_rms_dbfs < silent_voice_dbfs`) without false SNR failures and
+/// marking ultra-short windows (`< min_window_ms`) cleanly.
+namespace bloodshot
+
+/// Per-interval dialogue SNR gate outcome.
+@derive(Copy, Eq, Show)
+pub enum DialogueSnrStatus {
+    Pass
+    Fail
+    Silent
+}
+
+/// One timed word or line span `[start_s, end_s)` for dialogue-over-bed SNR checks.
+@derive(Eq, Show)
+pub struct DialogueInterval {
+    pub id: str
+    pub text: str = ""
+    pub start_s: f64
+    pub end_s: f64
+}
+
+/// Thresholds and analysis parameters for `analyze_dialogue_snr`.
+@derive(Copy)
+pub struct DialogueSnrConfig {
+    /// Minimum required broadband voice-over-bed margin in dB (`12.0` for word bar, `6.0` for line gate).
+    pub threshold_db: f32 = 12.0
+    /// Optional separate minimum margin in dB for the speech intelligibility band (`band_low_hz..band_high_hz`).
+    pub band_threshold_db: Option<f32> = .None
+    /// Intervals whose voice RMS falls below this level (dBFS) are classified as `Silent`, not `Fail`.
+    pub silent_voice_dbfs: f32 = -60.0
+    /// Intervals shorter than this duration (ms) are flagged `short_window: true` as an advisory warning.
+    pub min_window_ms: f32 = 60.0
+    /// Nominal frame rate used to compute `start_frame` in reports.
+    pub fps: f64 = 60.0
+    /// Speech intelligibility band lower frequency in Hz.
+    pub band_low_hz: f32 = 1000.0
+    /// Speech intelligibility band upper frequency in Hz.
+    pub band_high_hz: f32 = 4000.0
+}
+
+/// Broadband and 1..4 kHz speech-band SNR measurements for a single dialogue interval.
+pub struct DialogueSnrItem {
+    pub id: str
+    pub text: str
+    pub start_s: f64
+    pub end_s: f64
+    pub start_frame: u64
+    pub duration_ms: f32
+    pub voice_rms_dbfs: f32
+    pub bed_rms_dbfs: f32
+    pub margin_db: f32
+    pub band_1k_4k_voice_dbfs: f32
+    pub band_1k_4k_bed_dbfs: f32
+    pub band_1k_4k_margin_db: f32
+    pub silent_window: bool
+    pub short_window: bool
+    pub status: DialogueSnrStatus
+}
+
+/// Complete dialogue-over-bed SNR report across a combined voice + bed mix.
+pub struct DialogueSnrReport {
+    pub integrated_lufs: f32
+    pub true_peak_dbtp: f32
+    pub threshold_db: f32
+    pub band_threshold_db: Option<f32>
+    pub min_margin_db: Option<f32>
+    pub min_band_1k_4k_margin_db: Option<f32>
+    pub fail_count: u64
+    pub silent_count: u64
+    pub short_count: u64
+    pub passed: bool
+    pub items: Vec<DialogueSnrItem>
+}
+
+priv fn dialogue_status_label(status: DialogueSnrStatus) -> str {
+    match status {
+        DialogueSnrStatus.Pass => "pass"
+        DialogueSnrStatus.Fail => "fail"
+        DialogueSnrStatus.Silent => "silent"
+    }
+}
+
+priv fn sanitize_dialogue_config(raw: DialogueSnrConfig, sr: u32) -> DialogueSnrConfig {
+    let threshold_db = if std.f32.is_finite(raw.threshold_db) && raw.threshold_db >= 0.0 && raw.threshold_db <= 120.0 {
+        raw.threshold_db
+    } else {
+        12.0
+    }
+    let band_threshold_db: Option<f32> = match raw.band_threshold_db {
+        .Some(v) => {
+            if std.f32.is_finite(v) && v >= 0.0 && v <= 120.0 { .Some(v) } else { .Some(threshold_db) }
+        }
+        .None => .None
+    }
+    let silent_voice_dbfs = if std.f32.is_finite(raw.silent_voice_dbfs)
+        && raw.silent_voice_dbfs >= -120.0 && raw.silent_voice_dbfs <= -20.0 {
+        raw.silent_voice_dbfs
+    } else {
+        -60.0
+    }
+    let min_window_ms = if std.f32.is_finite(raw.min_window_ms) && raw.min_window_ms >= 0.0 {
+        raw.min_window_ms
+    } else {
+        60.0
+    }
+    let fps = if std.f64.is_finite(raw.fps) && raw.fps > 0.0 { raw.fps } else { 60.0 }
+    let nyq = (sr.to_f64() * 0.49).to_f32()
+    let low_raw = if std.f32.is_finite(raw.band_low_hz) && raw.band_low_hz > 20.0 { raw.band_low_hz } else { 1000.0 }
+    let high_raw = if std.f32.is_finite(raw.band_high_hz) && raw.band_high_hz > low_raw { raw.band_high_hz } else { 4000.0 }
+    let band_high_hz = if high_raw > nyq { nyq } else { high_raw }
+    let band_low_hz = if low_raw >= band_high_hz { band_high_hz * 0.25 } else { low_raw }
+    DialogueSnrConfig {
+        threshold_db, band_threshold_db, silent_voice_dbfs, min_window_ms, fps, band_low_hz, band_high_hz
+    }
+}
+
+/// Tail-inclusive Welch one-sided power spectrum over `[start_f, end_f)`: when `frames > n` and
+/// the regular 50%-overlap hops stop short of `frames`, adds a final tail-aligned window covering
+/// `[frames - n, frames)` so non-steady bursts near the end of an interval are never dropped.
+priv fn dialogue_welch_power(samples: [f32], start_f: u64, end_f: u64, n: u64) -> Vec<f64> {
+    let half = n / 2
+    let avg: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let total = samples.len / 2
+    if end_f <= start_f || end_f > total || n < 64 { return avg }
+    let frames = end_f - start_f
+    let width = if frames < n { frames } else { n }
+    let offset = if width < n { 0.5 } else { 0.0 }
+
+    let win: Vec<f32> = Vec.with_capacity(width)
+    let win_power: f64 = 0.0
+    for i in 0..width {
+        let u = (i.to_f64() + offset) / width.to_f64()
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * u)
+        win.push(w.to_f32())
+        win_power += w * w
+    }
+    if !(win_power > 0.0) { return avg }
+
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let hop = half
+    let w_start: u64 = 0
+    let n_win: u64 = 0
+    let last_end: u64 = 0
+    let done = false
+    while !done {
+        let base = start_f + w_start
+        for i in 0..width {
+            let ix = (base + i) * 2
+            let l = samples[ix]
+            let r = samples[ix + 1]
+            let w = win[i]
+            re[i] = if std.f32.is_finite(l) { l * w } else { 0.0 }
+            im[i] = if std.f32.is_finite(r) { r * w } else { 0.0 }
+        }
+        for i in width..n { re[i] = 0.0; im[i] = 0.0 }
+        audio.fft_radix2_inplace(mut re, mut im, n)
+        for k in 0..half + 1 {
+            let (rv, iv) = (re[k].to_f64(), im[k].to_f64())
+            let e = rv * rv + iv * iv
+            if k > 0 && k < half {
+                let (rj, ij) = (re[n - k].to_f64(), im[n - k].to_f64())
+                e += rj * rj + ij * ij
+            }
+            avg[k] += e
+        }
+        n_win += 1
+        last_end = w_start + width
+        if width < n || last_end >= frames {
+            done = true
+        } else if w_start + hop + width <= frames {
+            w_start += hop
+        } else {
+            w_start = frames - width
+        }
+    }
+    if n_win > 0 {
+        let scale = 1.0 / (2.0 * n.to_f64() * win_power * n_win.to_f64())
+        for k in 0..half + 1 { avg[k] *= scale }
+    }
+    avg
+}
+
+@budget(max_heap_allocs: 0)
+priv fn measure_stereo_rms_dbfs(samples: [f32], lo: u64, hi: u64) -> f32 {
+    if hi <= lo { return -120.0 }
+    let total = samples.len / 2
+    let clamped_hi = std.num.min<u64>(hi, total)
+    let sum_sq: f64 = 0.0
+    if clamped_hi > lo {
+        for fi in lo..clamped_hi {
+            let l_raw = samples[fi * 2]
+            let r_raw = samples[fi * 2 + 1]
+            let l = if std.f32.is_finite(l_raw) { l_raw.to_f64() } else { 0.0 }
+            let r = if std.f32.is_finite(r_raw) { r_raw.to_f64() } else { 0.0 }
+            sum_sq += 0.5 * (l * l + r * r)
+        }
+    }
+    linear_to_db(std.f64.sqrt(sum_sq / (hi - lo).to_f64()))
+}
+
+priv fn measure_band_rms_dbfs(samples: [f32], lo: u64, hi: u64, sr: u32, low_hz: f32, high_hz: f32) -> f32 {
+    if hi <= lo { return -120.0 }
+    let total = samples.len / 2
+    let clamped_hi = std.num.min<u64>(hi, total)
+    if clamped_hi <= lo { return -120.0 }
+    let frames = clamped_hi - lo
+    let fft_n: u64 = if frames <= 2048 { 2048 } else if frames <= 4096 { 4096 } else { SEC_FFT_N }
+    let power = dialogue_welch_power(samples, lo, clamped_hi, fft_n)
+    if power.len() < 2 { return -120.0 }
+    let bin_hz = sr.to_f64() / fft_n.to_f64()
+    let half = power.len() - 1
+    let lo_bin = low_hz.to_f64() / bin_hz
+    let hi_bin = high_hz.to_f64() / bin_hz
+    let k0 = std.num.max<u64>(1, std.f64.floor(lo_bin).to_u64())
+    let k1 = std.num.min<u64>(half, std.f64.floor(hi_bin + 1.0).to_u64())
+    let sum: f64 = 0.0
+    if k0 <= k1 {
+        for k in k0..k1 + 1 {
+            let left = k.to_f64() - 0.5
+            let right = if k == half { k.to_f64() } else { k.to_f64() + 0.5 }
+            let ov = std.num.min<f64>(right, hi_bin) - std.num.max<f64>(left, lo_bin)
+            if ov > 0.0 {
+                let frac = if k == half { ov * 2.0 } else { ov }
+                sum += power[k] * frac
+            }
+        }
+    }
+    // Scale by active fraction when the stem ended before `hi` (tail zero-padding).
+    let span_frames = hi - lo
+    if frames < span_frames {
+        sum *= frames.to_f64() / span_frames.to_f64()
+    }
+    linear_to_db(std.f64.sqrt(sum))
+}
+
+priv fn sum_stereo_pair(a: [f32], b: [f32]) -> Vec<f32> {
+    let n = std.num.max<u64>(a.len / 2, b.len / 2) * 2
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..(a.len / 2) * 2 {
+        let v = a[i]
+        if std.f32.is_finite(v) { out[i] += v }
+    }
+    for i in 0..(b.len / 2) * 2 {
+        let v = b[i]
+        if std.f32.is_finite(v) { out[i] += v }
+    }
+    out
+}
+
+priv fn dialogue_start_frame(start_s: f64, fps: f64) -> u64 {
+    if !std.f64.is_finite(start_s) || start_s <= 0.0 { return 0 }
+    std.f64.floor(start_s * fps + 0.5).to_u64()
+}
+
+priv fn dialogue_option_num(v: Option<f32>, decimals: u32) -> str {
+    match v {
+        .Some(x) => sec_num(x, decimals)
+        .None => "null"
+    }
+}
+
+/// Evaluates broadband and 1..4 kHz voice-over-bed SNR for each timed interval in `intervals`.
+/// Both `voice` and `bed` are interleaved stereo PCM buffers at `sample_rate`.
+pub fn analyze_dialogue_snr(
+    voice: [f32],
+    bed: [f32],
+    sample_rate: u32,
+    intervals: [DialogueInterval],
+    config: DialogueSnrConfig,
+) -> DialogueSnrReport {
+    let sr = sec_rate(sample_rate)
+    let cfg = sanitize_dialogue_config(config, sr)
+    let mix = sum_stereo_pair(voice, bed)
+    let total_frames = mix.len() / 2
+    let clip_dur_s = total_frames.to_f64() / sr.to_f64()
+    let aud = analyze_audio(audio.Buffer { sample_rate: sr, samples: move mix }, AudioGateConfig.default())
+
+    let items: Vec<DialogueSnrItem> = Vec.with_capacity(intervals.len)
+    let min_margin: Option<f32> = .None
+    let min_band_margin: Option<f32> = .None
+    let fail_count: u64 = 0
+    let silent_count: u64 = 0
+    let short_count: u64 = 0
+    let evaluated_count: u64 = 0
+
+    for i in 0..intervals.len {
+        let iv = intervals[i]
+        let finite_bounds = std.f64.is_finite(iv.start_s) && std.f64.is_finite(iv.end_s)
+        let valid_order = finite_bounds && iv.start_s >= 0.0 && iv.end_s > iv.start_s
+        let in_bounds = valid_order && iv.start_s < clip_dur_s && iv.end_s <= clip_dur_s + 1.0e-6
+        let (lo, hi) = if in_bounds {
+            sec_span_frames(total_frames, sr, iv.start_s, iv.end_s)
+        } else {
+            (0u64, 0u64)
+        }
+        let dur_s = if valid_order { iv.end_s - iv.start_s } else { 0.0 }
+        let duration_ms = (dur_s * 1000.0).to_f32()
+        let short_window = in_bounds && hi > lo && duration_ms < cfg.min_window_ms
+        if short_window { short_count += 1 }
+
+        let voice_rms_dbfs = if in_bounds && hi > lo { measure_stereo_rms_dbfs(voice, lo, hi) } else { -120.0 }
+        let bed_rms_dbfs = if in_bounds && hi > lo { measure_stereo_rms_dbfs(bed, lo, hi) } else { -120.0 }
+        let margin_db = voice_rms_dbfs - bed_rms_dbfs
+        let band_voice = if in_bounds && hi > lo {
+            measure_band_rms_dbfs(voice, lo, hi, sr, cfg.band_low_hz, cfg.band_high_hz)
+        } else { -120.0 }
+        let band_bed = if in_bounds && hi > lo {
+            measure_band_rms_dbfs(bed, lo, hi, sr, cfg.band_low_hz, cfg.band_high_hz)
+        } else { -120.0 }
+        let band_margin = band_voice - band_bed
+
+        let silent_window = in_bounds && hi > lo && voice_rms_dbfs < cfg.silent_voice_dbfs
+        let status = if !in_bounds || hi <= lo {
+            fail_count += 1
+            DialogueSnrStatus.Fail
+        } else if silent_window {
+            silent_count += 1
+            DialogueSnrStatus.Silent
+        } else {
+            evaluated_count += 1
+            let bb_ok = margin_db >= cfg.threshold_db
+            let band_ok = match cfg.band_threshold_db {
+                .Some(bt) => band_margin >= bt
+                .None => true
+            }
+            min_margin = match min_margin {
+                .Some(cur) => .Some(if margin_db < cur { margin_db } else { cur })
+                .None => .Some(margin_db)
+            }
+            min_band_margin = match min_band_margin {
+                .Some(cur) => .Some(if band_margin < cur { band_margin } else { cur })
+                .None => .Some(band_margin)
+            }
+            if bb_ok && band_ok {
+                DialogueSnrStatus.Pass
+            } else {
+                fail_count += 1
+                DialogueSnrStatus.Fail
+            }
+        }
+
+        items.push(DialogueSnrItem {
+            id: iv.id.clone()
+            text: iv.text.clone()
+            start_s: iv.start_s
+            end_s: iv.end_s
+            start_frame: dialogue_start_frame(iv.start_s, cfg.fps)
+            duration_ms
+            voice_rms_dbfs
+            bed_rms_dbfs
+            margin_db
+            band_1k_4k_voice_dbfs: band_voice
+            band_1k_4k_bed_dbfs: band_bed
+            band_1k_4k_margin_db: band_margin
+            silent_window
+            short_window
+            status
+        })
+    }
+
+    DialogueSnrReport {
+        integrated_lufs: aud.integrated_lufs
+        true_peak_dbtp: aud.true_peak_dbtp
+        threshold_db: cfg.threshold_db
+        band_threshold_db: cfg.band_threshold_db
+        min_margin_db: min_margin
+        min_band_1k_4k_margin_db: min_band_margin
+        fail_count
+        silent_count
+        short_count
+        passed: fail_count == 0 && evaluated_count > 0
+        items
+    }
+}
+
+/// Evaluates dialogue-over-bed SNR from named stems: every stem matching `voice_name` is summed
+/// as the voice signal and all remaining stems are summed as the competing bed. Requires at least
+/// one stem matching `voice_name` and at least one competing non-voice stem.
+pub fn analyze_dialogue_stems(
+    stems: [StemInput],
+    voice_name: str,
+    sample_rate: u32,
+    intervals: [DialogueInterval],
+    config: DialogueSnrConfig,
+) -> DialogueSnrReport fails { Error } {
+    let voice_stems: u64 = 0
+    let bed_stems: u64 = 0
+    let max_frames: u64 = 0
+    for si in 0..stems.len {
+        if stems[si].name == voice_name { voice_stems += 1 } else { bed_stems += 1 }
+        let f = stems[si].samples.len() / 2
+        if f > max_frames { max_frames = f }
+    }
+    if voice_stems == 0 {
+        fail err(ErrorKind.Verify, "dialogue voice stem '$voice_name' not found")
+    }
+    if bed_stems == 0 {
+        fail err(ErrorKind.Verify, "dialogue SNR requires at least one competing non-voice stem alongside '$voice_name'")
+    }
+    let voice: Vec<f32> = Vec.filled(max_frames * 2, 0.0)
+    let bed: Vec<f32> = Vec.filled(max_frames * 2, 0.0)
+    for si in 0..stems.len {
+        let sv = stems[si].samples.view_of()
+        let count = (sv.len / 2) * 2
+        if stems[si].name == voice_name {
+            for i in 0..count {
+                let v = sv[i]
+                if std.f32.is_finite(v) { voice[i] += v }
+            }
+        } else {
+            for i in 0..count {
+                let v = sv[i]
+                if std.f32.is_finite(v) { bed[i] += v }
+            }
+        }
+    }
+    analyze_dialogue_snr(voice.view_of(), bed.view_of(), sample_rate, intervals, config)
+}
+
+/// Formats `r` as a compact single-line RFC 8259 JSON object.
+pub fn DialogueSnrReport.to_json(r: DialogueSnrReport) -> str {
+    let s: str = "{\"passed\":${r.passed}"
+    s.push(",\"integrated_lufs\":${sec_num(r.integrated_lufs, 2u32)}")
+    s.push(",\"true_peak_dbtp\":${sec_num(r.true_peak_dbtp, 2u32)}")
+    s.push(",\"threshold_db\":${sec_num(r.threshold_db, 2u32)}")
+    s.push(",\"band_threshold_db\":${dialogue_option_num(r.band_threshold_db, 2u32)}")
+    s.push(",\"min_margin_db\":${dialogue_option_num(r.min_margin_db, 2u32)}")
+    s.push(",\"min_band_1k_4k_margin_db\":${dialogue_option_num(r.min_band_1k_4k_margin_db, 2u32)}")
+    s.push(",\"fail_count\":${r.fail_count}")
+    s.push(",\"silent_count\":${r.silent_count}")
+    s.push(",\"short_count\":${r.short_count}")
+    s.push(",\"items\":[")
+    for i in 0..r.items.len() {
+        if i > 0 { s.push(",") }
+        let it = r.items[i]
+        s.push("{\"id\":${std.json.encode(it.id)}")
+        s.push(",\"text\":${std.json.encode(it.text)}")
+        s.push(",\"start_s\":${sec_num64(it.start_s, 3u32)}")
+        s.push(",\"end_s\":${sec_num64(it.end_s, 3u32)}")
+        s.push(",\"start_frame\":${it.start_frame}")
+        s.push(",\"duration_ms\":${sec_num(it.duration_ms, 1u32)}")
+        s.push(",\"voice_rms_dbfs\":${sec_num(it.voice_rms_dbfs, 2u32)}")
+        s.push(",\"bed_rms_dbfs\":${sec_num(it.bed_rms_dbfs, 2u32)}")
+        s.push(",\"margin_db\":${sec_num(it.margin_db, 2u32)}")
+        s.push(",\"band_1k_4k_voice_dbfs\":${sec_num(it.band_1k_4k_voice_dbfs, 2u32)}")
+        s.push(",\"band_1k_4k_bed_dbfs\":${sec_num(it.band_1k_4k_bed_dbfs, 2u32)}")
+        s.push(",\"band_1k_4k_margin_db\":${sec_num(it.band_1k_4k_margin_db, 2u32)}")
+        s.push(",\"silent_window\":${it.silent_window}")
+        s.push(",\"short_window\":${it.short_window}")
+        s.push(",\"status\":${std.json.encode(dialogue_status_label(it.status))}}")
+    }
+    s.push("]}")
+    s
+}
+
+/// Formats `r` as a compact human-readable report.
+pub fn DialogueSnrReport.summary(r: DialogueSnrReport) -> str {
+    let verdict = if r.passed { "PASS" } else { "FAIL" }
+    let min_s = match r.min_margin_db {
+        .Some(v) => "${sec_num(v, 2u32)} dB"
+        .None => "n/a"
+    }
+    let out = "dialogue_snr: $verdict (threshold=${sec_num(r.threshold_db, 1u32)} dB, min=$min_s, fail=${r.fail_count}, silent=${r.silent_count}, short=${r.short_count}, LUFS=${sec_num(r.integrated_lufs, 2u32)}, peak=${sec_num(r.true_peak_dbtp, 2u32)} dBTP)"
+    for i in 0..r.items.len() {
+        let it = r.items[i]
+        let tag = dialogue_status_label(it.status)
+        let short_tag = if it.short_window { " [short]" } else { "" }
+        let label = if it.text.len() > 0 { "${it.id} \"${it.text}\"" } else { it.id.clone() }
+        out.push("\n  [$tag] $label [${sec_num64(it.start_s, 3u32)}..${sec_num64(it.end_s, 3u32)}s f${it.start_frame}] margin=${sec_num(it.margin_db, 2u32)} dB (1-4k=${sec_num(it.band_1k_4k_margin_db, 2u32)} dB)$short_tag")
+    }
+    out
+}

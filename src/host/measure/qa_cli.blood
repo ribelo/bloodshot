@@ -21,6 +21,11 @@ priv fn qa_usage_text() -> str {
     s.push("  --cues SPEC            Check A/V sync within +-150 ms: 't1,t2,...' or 'name:sec,...'\n")
     s.push("  --sections SPEC        Analyze named spans: 'name:start_s:end_s,...'\n")
     s.push("  --stem NAME=FILE.wav   Add a stem WAV for per-stem section/masking QA (repeatable)\n")
+    s.push("  --dialogue-voice NAME  Run per-interval voice-over-bed SNR QA using stem NAME as voice\n")
+    s.push("  --dialogue-intervals F JSON array of {id,text,start_s,end_s} spans (defaults to --sections)\n")
+    s.push("  --dialogue-threshold-db F  Min voice-over-bed broadband SNR margin in dB (default 12)\n")
+    s.push("  --dialogue-band-db F   Optional min 1-4 kHz speech-band SNR margin in dB\n")
+    s.push("  --dialogue-silent-db F Voice RMS floor below which a window is Silent (default -60)\n")
     s.push("  --chroma               Emit 12-bin normalized chroma (C..B) per section (or full audio)\n")
     s.push("  --loop                 Treat audio as a seamless loop (check seam_delta, skip edge chops)\n")
     s.push("  --loop-audio           Run detailed cyclic loop-seam QA (step, slope, RMS, xfade hint)\n")
@@ -135,6 +140,12 @@ priv struct QaCliOptions {
     as_json: bool = false
     pcfg: PictureQaConfig = PictureQaConfig.default()
     acfg: AudioQaConfig = AudioQaConfig.default()
+    dialogue_voice: str = ""
+    dialogue_intervals_path: str = ""
+    dialogue_cfg: DialogueSnrConfig = DialogueSnrConfig {}
+    has_dialogue_threshold: bool = false
+    has_dialogue_band: bool = false
+    has_dialogue_silent: bool = false
 }
 
 priv struct QaRunResults {
@@ -150,6 +161,7 @@ priv struct QaRunResults {
     loop_rep: Option<AudioLoopReport> = .None
     cue_reps: Vec<QaCueResult> = []
     stem_reps: Vec<StemReport> = []
+    dialogue_rep: Option<DialogueSnrReport> = .None
 }
 
 /// Parses `qa` CLI arguments; returns `.None` when `-h` / `--help` is encountered.
@@ -203,6 +215,31 @@ priv fn parse_qa_args(args: Vec<str>) -> Option<QaCliOptions> fails { Error } {
             opts.section_marks = parse_qa_sections(need_arg(args, mut i, a)?)?
         } else if a == "--stem" {
             opts.stem_specs.push(parse_qa_stem_arg(need_arg(args, mut i, a)?)?)
+        } else if a == "--dialogue-voice" {
+            opts.dialogue_voice = need_arg(args, mut i, a)?
+        } else if a == "--dialogue-intervals" {
+            opts.dialogue_intervals_path = need_arg(args, mut i, a)?
+        } else if a == "--dialogue-threshold-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) || v < 0.0 || v > 120.0 {
+                fail err(ErrorKind.Cli, "--dialogue-threshold-db must be finite in [0, 120]")
+            }
+            opts.has_dialogue_threshold = true
+            opts.dialogue_cfg = DialogueSnrConfig { threshold_db: v.to_f32(), ..opts.dialogue_cfg }
+        } else if a == "--dialogue-band-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) || v < 0.0 || v > 120.0 {
+                fail err(ErrorKind.Cli, "--dialogue-band-db must be finite in [0, 120]")
+            }
+            opts.has_dialogue_band = true
+            opts.dialogue_cfg = DialogueSnrConfig { band_threshold_db: .Some(v.to_f32()), ..opts.dialogue_cfg }
+        } else if a == "--dialogue-silent-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) || v < -120.0 || v > -20.0 {
+                fail err(ErrorKind.Cli, "--dialogue-silent-db must be finite in [-120, -20]")
+            }
+            opts.has_dialogue_silent = true
+            opts.dialogue_cfg = DialogueSnrConfig { silent_voice_dbfs: v.to_f32(), ..opts.dialogue_cfg }
         } else if a == "--chroma" {
             opts.want_chroma = true
         } else if a == "--loop" {
@@ -254,6 +291,14 @@ priv fn validate_qa_options(mut opts: QaCliOptions) needs { std.sys.Fs } fails {
     if opts.cue_specs.len() > 0 && (opts.frame_paths.len() == 0 || opts.audio_path.len() == 0) {
         fail err(ErrorKind.Cli, "--cues requires both frames (--frames DIR) and --audio FILE.wav")
     }
+    if opts.dialogue_voice.len() > 0 && opts.stem_specs.len() < 2 {
+        fail err(ErrorKind.Cli, "--dialogue-voice requires at least 2 --stem inputs (voice plus competing bed)")
+    }
+    let has_dialogue_opts = opts.dialogue_intervals_path.len() > 0
+        || opts.has_dialogue_threshold || opts.has_dialogue_band || opts.has_dialogue_silent
+    if has_dialogue_opts && opts.dialogue_voice.len() == 0 {
+        fail err(ErrorKind.Cli, "--dialogue-intervals and --dialogue-*-db require --dialogue-voice NAME")
+    }
 }
 
 priv fn qa_run_audio(
@@ -295,7 +340,7 @@ priv fn qa_run_audio(
     out.aud_rep = .Some(analyze_audio_qa(buf, AudioGateConfig.default(), opts.acfg))
 }
 
-priv fn qa_run_stems(opts: QaCliOptions) -> Vec<StemReport> needs { std.sys.Fs } fails { Error } {
+priv fn qa_run_stems(opts: QaCliOptions, mut out: QaRunResults) needs { std.sys.Fs } fails { Error } {
     let inputs_v: Vec<StemInput> = Vec.with_capacity(opts.stem_specs.len())
     let stem_sr: u32 = 0u32
     let max_f: u64 = 0
@@ -316,7 +361,10 @@ priv fn qa_run_stems(opts: QaCliOptions) -> Vec<StemReport> needs { std.sys.Fs }
     } else {
         [SectionMark { name: "full", start_s: 0.0, end_s: max_f.to_f64() / stem_sr.to_f64() }]
     }
-    analyze_stems(inputs_v.view_of(), stem_sr, marks_use.view_of())
+    out.stem_reps = analyze_stems(inputs_v.view_of(), stem_sr, marks_use.view_of())
+    if opts.dialogue_voice.len() > 0 {
+        out.dialogue_rep = .Some(run_dialogue_stems_qa(inputs_v.view_of(), stem_sr, max_f, opts)?)
+    }
 }
 
 priv fn execute_qa_checks(opts: QaCliOptions) -> QaRunResults needs { std.sys.Fs, Host } fails { Error } {
@@ -347,7 +395,7 @@ priv fn execute_qa_checks(opts: QaCliOptions) -> QaRunResults needs { std.sys.Fs
         qa_run_audio(opts, frame_lumas.view_of(), mut out)?
     }
     if opts.stem_specs.len() > 0 {
-        out.stem_reps = qa_run_stems(opts)?
+        qa_run_stems(opts, mut out)?
     }
     out
 }
@@ -378,6 +426,7 @@ priv fn format_qa_json(opts: QaCliOptions, res: QaRunResults, passed: bool, pic_
     if opts.spec_out.len() > 0 { out.push(",\"spec_out\":${std.json.encode(opts.spec_out)}") }
     if opts.seam_wave_out.len() > 0 { out.push(",\"seam_wave_out\":${std.json.encode(opts.seam_wave_out)}") }
     if opts.cue_specs.len() > 0 { out.push(",\"cues\":${qa_cues_json(res.cue_reps.view_of())}") }
+    if res.dialogue_rep is .Some(dr) { out.push(",\"dialogue_snr\":${dr.to_json()}") }
     out.push("}\n")
     out
 }
@@ -406,6 +455,7 @@ priv fn write_qa_text(
     }
     if opts.want_chroma { measure_stdout("chroma: ${res.chroma_json}\n")? }
     if res.loop_rep is .Some(lr) { measure_stdout("loop_seam: ${lr.to_json()}\n")? }
+    if res.dialogue_rep is .Some(dr) { measure_stdout("${dr.summary()}\n")? }
 }
 
 priv fn run_qa_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Host } {
@@ -429,7 +479,8 @@ priv fn run_qa_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Hos
             .None => (true, if opts.as_json { "null" } else { "" })
         }
         let loop_ok = match run.loop_rep { .Some(lr) => lr.ok, .None => true }
-        let passed = pic_ok && aud_ok && loop_ok
+        let dialogue_ok = match run.dialogue_rep { .Some(dr) => dr.passed, .None => true }
+        let passed = pic_ok && aud_ok && loop_ok && dialogue_ok
         if opts.as_json {
             measure_stdout(format_qa_json(opts, run, passed, pic_out, aud_out))?
         } else {

@@ -1,0 +1,193 @@
+/// Pure-Blood unit tests for per-word / per-interval dialogue-over-bed SNR verification.
+namespace bloodshot
+
+priv fn append_tone_into(mut dst: Vec<f32>, sr: u32, start_s: f64, end_s: f64, freq_hz: f64, db: f32) {
+    let total = dst.len() / 2
+    let (lo, hi) = sec_span_frames(total, sr, start_s, end_s)
+    let amp = db_to_linear(db).to_f64()
+    let w = std.f64.TAU * freq_hz / sr.to_f64()
+    for fi in lo..hi {
+        let s = (amp * std.f64.sin(w * fi.to_f64())).to_f32()
+        dst[fi * 2] += s
+        dst[fi * 2 + 1] += s
+    }
+}
+
+test "audio.dialogue: measures broadband and 1-4 kHz SNR, flags silent and short windows" {
+    let sr = 48000u32
+    let total_frames = 48000u64 * 2
+    let voice: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+    let bed: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+
+    // Steady -30 dBFS bed at 200 Hz across the whole clip.
+    append_tone_into(mut bed, sr, 0.0, 2.0, 200.0, -30.0)
+    // Word 0 [0.10, 0.40): -14 dBFS 1.8 kHz voice -> +16 dB broadband margin (PASS).
+    append_tone_into(mut voice, sr, 0.10, 0.40, 1800.0, -14.0)
+    // Word 1 [0.50, 0.54): 40 ms short Polish conjunction "i" at -14 dBFS -> short_window=true, PASS.
+    append_tone_into(mut voice, sr, 0.50, 0.54, 2000.0, -14.0)
+    // Pause [0.70, 0.90): no voice -> silent_window=true, Silent (must not fail!).
+    // Word 2 [1.00, 1.30): loud -20 dBFS bed burst under -14 dBFS voice -> +6 dB margin (FAIL at 12 dB).
+    append_tone_into(mut bed, sr, 1.00, 1.30, 1500.0, -20.0)
+    append_tone_into(mut voice, sr, 1.00, 1.30, 2000.0, -14.0)
+
+    let intervals: [DialogueInterval; 4] = [
+        DialogueInterval { id: "w0", text: "clear", start_s: 0.10, end_s: 0.40 },
+        DialogueInterval { id: "w1", text: "i", start_s: 0.50, end_s: 0.54 },
+        DialogueInterval { id: "w2", text: "", start_s: 0.70, end_s: 0.90 },
+        DialogueInterval { id: "w3", text: "masked", start_s: 1.00, end_s: 1.30 },
+    ]
+
+    let rep = analyze_dialogue_snr(voice.view_of(), bed.view_of(), sr, intervals, DialogueSnrConfig {})
+    assert !rep.passed
+    assert rep.fail_count == 1
+    assert rep.silent_count == 1
+    assert rep.short_count == 1
+    assert rep.items.len() == 4
+
+    assert rep.items[0].status == DialogueSnrStatus.Pass
+    assert rep.items[0].margin_db > 14.5 && rep.items[0].margin_db < 17.5
+    assert rep.items[0].band_1k_4k_margin_db > 30.0
+    assert !rep.items[0].silent_window && !rep.items[0].short_window
+    assert rep.items[0].start_frame == 6
+
+    assert rep.items[1].status == DialogueSnrStatus.Pass
+    assert rep.items[1].short_window && !rep.items[1].silent_window
+    assert rep.items[1].margin_db > 14.5
+
+    assert rep.items[2].status == DialogueSnrStatus.Silent
+    assert rep.items[2].silent_window && !rep.items[2].short_window
+
+    assert rep.items[3].status == DialogueSnrStatus.Fail
+    assert rep.items[3].margin_db < 8.0 && rep.items[3].band_1k_4k_margin_db < 8.0
+
+    // Same clip passes a line-level 5 dB gate.
+    let line_rep = analyze_dialogue_snr(
+        voice.view_of(), bed.view_of(), sr, intervals,
+        DialogueSnrConfig { threshold_db: 5.0, ..DialogueSnrConfig {} },
+    )
+    assert line_rep.passed && line_rep.fail_count == 0
+
+    // JSON round-trip validity.
+    let js = rep.to_json()
+    let doc = std.json.decode<std.json.Value>(js)?
+    assert doc is std.json.Value.Object { .. }
+    assert js.contains("\"status\":\"silent\"") && js.contains("\"short_window\":true")
+    assert rep.summary().contains("dialogue_snr: FAIL")
+}
+
+test "audio.dialogue: 1-4 kHz band threshold catches in-band masker even when broadband passes" {
+    let sr = 48000u32
+    let total_frames = 48000u64
+    let voice: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+    let bed: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+
+    // Voice has strong 300 Hz fundamental (-10 dBFS) + modest 2 kHz clarity (-24 dBFS).
+    // Bed has -26 dBFS tone right at 2 kHz: broadband margin is ~16 dB (PASS),
+    // while 1..4 kHz speech-band margin is only ~2 dB (FAIL under 8 dB band bar).
+    append_tone_into(mut voice, sr, 0.1, 0.6, 300.0, -10.0)
+    append_tone_into(mut voice, sr, 0.1, 0.6, 2000.0, -24.0)
+    append_tone_into(mut bed, sr, 0.1, 0.6, 2000.0, -26.0)
+
+    let iv: [DialogueInterval; 1] = [DialogueInterval { id: "w0", text: "bright", start_s: 0.1, end_s: 0.6 }]
+    let bb_only = analyze_dialogue_snr(voice.view_of(), bed.view_of(), sr, iv, DialogueSnrConfig { threshold_db: 12.0, ..DialogueSnrConfig {} })
+    assert bb_only.passed
+    assert bb_only.items[0].margin_db > 14.0
+    assert bb_only.items[0].band_1k_4k_margin_db > 0.5 && bb_only.items[0].band_1k_4k_margin_db < 3.5
+
+    let with_band = analyze_dialogue_snr(
+        voice.view_of(), bed.view_of(), sr, iv,
+        DialogueSnrConfig { threshold_db: 12.0, band_threshold_db: .Some(8.0), ..DialogueSnrConfig {} },
+    )
+    assert !with_band.passed && with_band.fail_count == 1
+    assert with_band.items[0].status == DialogueSnrStatus.Fail
+}
+
+test "audio.dialogue: analyze_dialogue_stems sums non-voice stems as competing bed" {
+    let sr = 48000u32
+    let total_frames = 48000u64
+    let v_s: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+    let m_s: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+    let f_s: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+
+    append_tone_into(mut v_s, sr, 0.1, 0.5, 1600.0, -12.0)
+    // Music and foley at orthogonal frequencies: each alone is -28 dBFS, summed bed is -25 dBFS (~13 dB margin).
+    append_tone_into(mut m_s, sr, 0.0, 1.0, 220.0, -28.0)
+    append_tone_into(mut f_s, sr, 0.0, 1.0, 3200.0, -28.0)
+
+    let stems: Vec<StemInput> = [
+        StemInput { name: "voice", samples: move v_s },
+        StemInput { name: "music", samples: move m_s },
+        StemInput { name: "foley", samples: move f_s },
+    ]
+    let iv: [DialogueInterval; 1] = [DialogueInterval { id: "line1", text: "hello", start_s: 0.1, end_s: 0.5 }]
+    let rep = analyze_dialogue_stems(stems.view_of(), "voice", sr, iv, DialogueSnrConfig { threshold_db: 12.0, ..DialogueSnrConfig {} })?
+    assert rep.passed
+    assert rep.items[0].margin_db > 12.0 && rep.items[0].margin_db < 14.0
+    assert rep.min_margin_db is .Some(m) && m > 12.0
+}
+
+test "audio.dialogue: 1-4 kHz Welch tail window captures bursts in final 4095 frames" {
+    let sr = 48000u32
+    let span_frames = 12287u64
+    let voice: Vec<f32> = Vec.filled(span_frames * 2, 0.0)
+    let bed: Vec<f32> = Vec.filled(span_frames * 2, 0.0)
+    let dur_s = span_frames.to_f64() / sr.to_f64()
+    // Voice is steady -14 dBFS at 2 kHz across all 12287 frames.
+    append_tone_into(mut voice, sr, 0.0, dur_s, 2000.0, -14.0)
+    // Bed has a loud -10 dBFS 2 kHz masker ONLY in the final 3500 frames (8787..12287),
+    // which a hop-only 8192-point Welch loop would drop completely.
+    append_tone_into(mut bed, sr, 8787.0 / sr.to_f64(), dur_s, 2000.0, -10.0)
+
+    let iv: [DialogueInterval; 1] = [DialogueInterval { id: "tail", text: "burst", start_s: 0.0, end_s: dur_s }]
+    let rep = analyze_dialogue_snr(
+        voice.view_of(), bed.view_of(), sr, iv,
+        DialogueSnrConfig { threshold_db: 0.0, band_threshold_db: .Some(6.0), ..DialogueSnrConfig {} },
+    )
+    assert !rep.passed && rep.fail_count == 1
+    assert rep.items[0].band_1k_4k_bed_dbfs > -22.0
+    assert rep.items[0].band_1k_4k_margin_db < 6.0
+}
+
+test "audio.dialogue: rejects OOB, inverted, all-silent, empty, unmatched voice, and single-stem inputs" {
+    let sr = 48000u32
+    let frames = 48000u64
+    let voice: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let bed: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    append_tone_into(mut bed, sr, 0.0, 1.0, 220.0, -30.0)
+
+    // Inverted and out-of-bounds spans must fail, never pass as Silent.
+    let bad_ivs: [DialogueInterval; 2] = [
+        DialogueInterval { id: "inv", text: "", start_s: 0.6, end_s: 0.4 },
+        DialogueInterval { id: "oob", text: "", start_s: 10.0, end_s: 11.0 },
+    ]
+    let bad_rep = analyze_dialogue_snr(voice.view_of(), bed.view_of(), sr, bad_ivs, DialogueSnrConfig {})
+    assert !bad_rep.passed && bad_rep.fail_count == 2 && bad_rep.silent_count == 0
+    assert bad_rep.items[0].status == DialogueSnrStatus.Fail && !bad_rep.items[0].silent_window
+    assert bad_rep.items[1].status == DialogueSnrStatus.Fail && !bad_rep.items[1].silent_window
+
+    // All-silent voice and empty intervals must never pass vacuously.
+    let silent_iv: [DialogueInterval; 1] = [DialogueInterval { id: "s0", text: "", start_s: 0.1, end_s: 0.5 }]
+    let silent_rep = analyze_dialogue_snr(voice.view_of(), bed.view_of(), sr, silent_iv, DialogueSnrConfig {})
+    assert !silent_rep.passed && silent_rep.silent_count == 1 && silent_rep.min_margin_db.is_none()
+    let empty_ivs: Vec<DialogueInterval> = []
+    let empty_rep = analyze_dialogue_snr(voice.view_of(), bed.view_of(), sr, empty_ivs.view_of(), DialogueSnrConfig {})
+    assert !empty_rep.passed && empty_rep.items.len() == 0
+
+    // Unmatched voice_name and single-stem no-bed inputs fail with Error.
+    let only_voice: Vec<StemInput> = [StemInput { name: "voice", samples: voice.clone() }]
+    let no_bed_err = try {
+        let _ = analyze_dialogue_stems(only_voice.view_of(), "voice", sr, silent_iv, DialogueSnrConfig {})?
+        false
+    } catch { Error { .. } => true }
+    assert no_bed_err
+
+    let two_stems: Vec<StemInput> = [
+        StemInput { name: "voice", samples: move voice },
+        StemInput { name: "music", samples: move bed },
+    ]
+    let unmatched_err = try {
+        let _ = analyze_dialogue_stems(two_stems.view_of(), "narrator", sr, silent_iv, DialogueSnrConfig {})?
+        false
+    } catch { Error { .. } => true }
+    assert unmatched_err
+}

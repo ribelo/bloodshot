@@ -1,0 +1,111 @@
+/// CLI helpers for `--dialogue-voice` / `--dialogue-intervals` in `qa_cli.blood`.
+namespace bloodshot
+
+priv fn json_f64_field(obj: std.json.Value, key: str, ctx: str) -> f64 fails { Error } {
+    let .Some(val) = obj.get_view(key) else {
+        fail err(ErrorKind.Cli, "$ctx: missing required numeric field '$key'")
+    }
+    let .Some(num) = val.as_f64() else {
+        fail err(ErrorKind.Cli, "$ctx: field '$key' must be a number")
+    }
+    num
+}
+
+priv fn json_str_field(obj: std.json.Value, key: str, fallback: str) -> str fails { Error } {
+    let .Some(val) = obj.get_view(key) else { return fallback.clone() }
+    match val {
+        std.json.Value.Str { value } => value.clone()
+        _ => fail err(ErrorKind.Cli, "dialogue interval field '$key' must be a string")
+    }
+}
+
+/// Loads a JSON array of `{"id": ..., "text": ..., "start_s": ..., "end_s": ...}` intervals.
+priv fn load_dialogue_intervals_json(path: str) -> Vec<DialogueInterval> needs { std.sys.Fs } fails { Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read --dialogue-intervals '$path'")
+    }
+    let doc = try { std.json.Value.parse_bytes(raw)? } catch {
+        std.json.Bad { .. } => fail err(ErrorKind.Cli, "invalid JSON in --dialogue-intervals '$path'")
+    }
+    if !(doc is std.json.Value.List { .. }) {
+        fail err(ErrorKind.Cli, "--dialogue-intervals '$path' must be a JSON array")
+    }
+    let count = doc.len()
+    if count == 0 {
+        fail err(ErrorKind.Cli, "--dialogue-intervals '$path' must contain at least one interval")
+    }
+    let out: Vec<DialogueInterval> = Vec.with_capacity(count)
+    for i in 0..count {
+        let .Some(entry) = doc.at_view(i) else { continue }
+        if !(entry is std.json.Value.Object { .. }) {
+            fail err(ErrorKind.Cli, "--dialogue-intervals[$i] must be a JSON object")
+        }
+        let ctx = "--dialogue-intervals[$i]"
+        let id = json_str_field(entry, "id", "w$i")?
+        let text = json_str_field(entry, "text", "")?
+        let start_s = json_f64_field(entry, "start_s", ctx)?
+        let end_s = json_f64_field(entry, "end_s", ctx)?
+        if !std.f64.is_finite(start_s) || !std.f64.is_finite(end_s) || start_s < 0.0 || !(end_s > start_s) {
+            fail err(ErrorKind.Cli, "$ctx: need 0 <= start_s < end_s")
+        }
+        out.push(DialogueInterval { id, text, start_s, end_s })
+    }
+    out
+}
+
+priv fn intervals_from_sections(marks: [SectionMark]) -> Vec<DialogueInterval> {
+    let out: Vec<DialogueInterval> = Vec.with_capacity(marks.len)
+    for i in 0..marks.len {
+        out.push(DialogueInterval {
+            id: marks[i].name.clone()
+            text: ""
+            start_s: marks[i].start_s
+            end_s: marks[i].end_s
+        })
+    }
+    out
+}
+
+priv fn run_dialogue_stems_qa(
+    stems: [StemInput],
+    stem_sr: u32,
+    max_frames: u64,
+    opts: QaCliOptions,
+) -> DialogueSnrReport needs { std.sys.Fs } fails { Error } {
+    let voice_count: u64 = 0
+    let bed_count: u64 = 0
+    for i in 0..stems.len {
+        if stems[i].name == opts.dialogue_voice { voice_count += 1 } else { bed_count += 1 }
+    }
+    if voice_count == 0 {
+        fail err(ErrorKind.Cli, "--dialogue-voice '${opts.dialogue_voice}' did not match any --stem NAME=FILE.wav")
+    }
+    if bed_count == 0 {
+        fail err(ErrorKind.Cli, "--dialogue-voice '${opts.dialogue_voice}' requires at least one competing non-voice --stem")
+    }
+    if max_frames == 0 {
+        fail err(ErrorKind.Cli, "--dialogue-voice stems contain 0 audio frames")
+    }
+    let clip_dur_s = max_frames.to_f64() / stem_sr.to_f64()
+    let intervals: Vec<DialogueInterval> = if opts.dialogue_intervals_path.len() > 0 {
+        load_dialogue_intervals_json(opts.dialogue_intervals_path)?
+    } else if opts.section_marks.len() > 0 {
+        intervals_from_sections(opts.section_marks.view_of())
+    } else {
+        [DialogueInterval { id: "full", text: "", start_s: 0.0, end_s: clip_dur_s }]
+    }
+    for i in 0..intervals.len() {
+        let iv = intervals[i]
+        if iv.start_s < 0.0 || !(iv.end_s > iv.start_s) || iv.start_s >= clip_dur_s || iv.end_s > clip_dur_s + 1.0e-6 {
+            fail err(
+                ErrorKind.Cli,
+                "dialogue interval '${iv.id}' [${iv.start_s}..${iv.end_s}s] exceeds clip duration (${clip_dur_s}s)",
+            )
+        }
+    }
+    let cfg = DialogueSnrConfig {
+        fps: opts.fps
+        ..opts.dialogue_cfg
+    }
+    analyze_dialogue_stems(stems, opts.dialogue_voice, stem_sr, intervals.view_of(), cfg)?
+}
