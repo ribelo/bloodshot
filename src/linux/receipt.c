@@ -68,13 +68,11 @@ static bool has_sha_ni(void) {
   return ((unsigned)r[1] & (1u << 29)) != 0; // SHA-NI
 }
 #else
-#include <cpuid.h>
 #include <immintrin.h>
 
 static bool has_sha_ni(void) {
-  unsigned a = 0, b = 0, c = 0, d = 0;
-  return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) &&
-         __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_SHA);
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("ssse3") && __builtin_cpu_supports("sha");
 }
 #endif
 
