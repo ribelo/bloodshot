@@ -1,0 +1,99 @@
+/// Hermetic tests for DP balanced caption chunking (`caption_chunks.blood`) and its
+/// bridge into upstream `captions.blood` (`format_srt`, `format_vtt`, `draw_captions`).
+namespace bloodshot
+
+priv fn cap_word(text: str, start_ms: u64, end_ms: u64) -> CaptionWord {
+    CaptionWord { text: text.clone(), start_ns: ms(start_ms), end_ns: ms(end_ms) }
+}
+
+test "bloodshot.caption_chunks: hanging 1-letter Polish words never end a non-final line" {
+    let words: Vec<CaptionWord> = [
+        cap_word("Krakow", 0, 300),
+        cap_word("i", 300, 400),
+        cap_word("Gdansk", 400, 800),
+        cap_word("w", 800, 900),
+        cap_word("Polsce", 900, 1400),
+    ]
+    let opts = CaptionChunkOptions { max_chars_per_line: 16u32, max_lines: 2u32 }
+    let chunks = group_caption_chunks(words.view_of(), opts)
+    assert chunks.len() == 1
+    assert chunks[0].lines.len() == 2
+    assert !chunks[0].lines[0].ends_with(" i") && !chunks[0].lines[0].ends_with(" w")
+    assert chunks[0].line_word_counts[0] + chunks[0].line_word_counts[1] == 5
+}
+
+test "bloodshot.caption_chunks: Polish/German uppercase, sharp-s, punctuation stripping, and pause breaks" {
+    let words: Vec<CaptionWord> = [
+        cap_word("Żółta", 0, 300),
+        cap_word("Straße,", 300, 700),
+        cap_word("część.", 700, 1000),
+        cap_word("Następny", 2000, 2400),
+        cap_word("kadr!", 2400, 2800),
+    ]
+    let opts = CaptionChunkOptions {
+        max_chars_per_line: 40u32
+        max_lines: 2u32
+        uppercase: true
+        strip_punctuation: true
+    }
+    let chunks = group_caption_chunks(words.view_of(), opts)
+    assert chunks.len() == 2
+    assert chunks[0].display_words == ["ŻÓŁTA", "STRASSE", "CZĘŚĆ"]
+    assert chunks[1].display_words == ["NASTĘPNY", "KADR"]
+}
+
+test "bloodshot.caption_chunks: lead/linger clamping, active word lookup, and bridge to format_srt/vtt" {
+    let words: Vec<CaptionWord> = [
+        cap_word("First", 500, 800),
+        cap_word("line.", 800, 1100),
+        cap_word("Second", 1200, 1500),
+        cap_word("line.", 1500, 1900),
+    ]
+    let opts = CaptionChunkOptions {
+        lead_ns: ms(100)
+        linger_ns: ms(450)
+    }
+    let chunks = group_caption_chunks(words.view_of(), opts)
+    assert chunks.len() == 2
+
+    // Lead-in before first word: chunk 0 visible at 400ms, active_word_index = .None.
+    let .Some(lead) = caption_at(chunks.view_of(), ms(420), opts) else { assert false; return }
+    assert lead.chunk_index == 0 && lead.active_word_index is .None && lead.since_show_ns == ms(20)
+
+    // Spoken word 1 of chunk 0 active at 900ms.
+    let .Some(mid) = caption_at(chunks.view_of(), ms(900), opts) else { assert false; return }
+    assert mid.chunk_index == 0 && mid.active_word_index == .Some(1)
+
+    // Chunk 1 lead-in clamps to chunk 0's end (1100ms), cutting chunk 0's linger cleanly without overlap.
+    let .Some(c1) = caption_at(chunks.view_of(), ms(1100), opts) else { assert false; return }
+    assert c1.chunk_index == 1 && c1.active_word_index is .None
+
+    // Bridge directly into upstream format_srt and format_vtt.
+    let cues = caption_chunks_to_cues(chunks.view_of(), opts)
+    assert cues.len() == 2
+    assert cues[0].start_ns == ms(400) && cues[0].end_ns == ms(1100)
+    assert cues[1].start_ns == ms(1100) && cues[1].end_ns == ms(2350)
+    let srt = format_srt(cues.view_of())
+    assert srt.contains("00:00:00,400 --> 00:00:01,100") && srt.contains("First line.")
+    let vtt = format_vtt(cues.view_of(), true)
+    assert vtt.starts_with("WEBVTT") && vtt.contains("<00:00:00.800>")
+}
+
+test "bloodshot.caption_chunks: overlapping words pick the latest-starting active word" {
+    let words: Vec<CaptionWord> = [
+        cap_word("Alpha", 100, 500),
+        cap_word("Beta", 300, 700),
+    ]
+    let opts = CaptionChunkOptions { lead_ns: 0, linger_ns: 0 }
+    let chunks = group_caption_chunks(words.view_of(), opts)
+    assert chunks.len() == 1
+
+    let .Some(a0) = caption_at(chunks.view_of(), ms(200), opts) else { assert false; return }
+    assert a0.active_word_index == .Some(0)
+
+    let .Some(ov) = caption_at(chunks.view_of(), ms(350), opts) else { assert false; return }
+    assert ov.active_word_index == .Some(1)
+
+    let .Some(a1) = caption_at(chunks.view_of(), ms(600), opts) else { assert false; return }
+    assert a1.active_word_index == .Some(1)
+}

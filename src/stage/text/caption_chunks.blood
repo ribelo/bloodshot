@@ -1,0 +1,487 @@
+/// Pure-Blood DP balanced word-timed caption chunking layered on top of `captions.blood`.
+///
+/// Groups flat `CaptionWord` alignments into multi-line `CaptionChunk`s honoring line-width
+/// budgets, speech pauses, sentence punctuation, Polish/German single-letter hanging-word
+/// avoidance (+10,000), final-line orphan penalties (+400), and lead/linger display windows.
+/// Use `caption_chunks_to_cues` to pipe chunks straight into `format_srt`, `format_vtt`, or
+/// `draw_captions`.
+namespace bloodshot
+
+/// Chunking, line-wrap, timing, and display-transform options for `group_caption_chunks`.
+@derive(Copy)
+pub struct CaptionChunkOptions {
+    /// Maximum Unicode characters per line (`40` for 16:9, `16` for 9:16 vertical).
+    pub max_chars_per_line: u32 = 40u32
+    /// Maximum lines per caption chunk (`0` defaults to `2`; clamped to `1..=8`).
+    pub max_lines: u32 = 2u32
+    /// Silence gap above which a new chunk always begins (nanoseconds).
+    pub max_gap_ns: u64 = 700_000_000
+    /// How early a chunk appears before its first word starts (default 2 frames at 30 fps).
+    pub lead_ns: u64 = 66_666_667
+    /// How long a chunk lingers after its last word ends, clamped before the next chunk.
+    pub linger_ns: u64 = 450_000_000
+    /// Convert display text to uppercase (ASCII plus common Polish and German diacritics, `ß` -> `SS`).
+    pub uppercase: bool = false
+    /// Strip trailing sentence/clause punctuation from display words.
+    pub strip_punctuation: bool = false
+}
+
+/// One balanced, word-timed caption chunk ready for rendering or `caption_chunks_to_cues`.
+@derive(Eq, Show)
+pub struct CaptionChunk {
+    pub words: Vec<CaptionWord>
+    pub display_words: Vec<str>
+    pub lines: Vec<str>
+    pub line_word_counts: Vec<u64>
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+/// The active caption chunk at a given timestamp, with exact spoken-word highlight state.
+@derive(Eq, Show)
+pub struct ActiveCaptionChunk {
+    pub chunk_index: u64
+    pub chunk: CaptionChunk
+    /// Index into `chunk.words` of the word whose `[start_ns, end_ns)` span contains `t_ns`,
+    /// or `.None` during lead-in, inter-word gaps, and post-speech linger.
+    pub active_word_index: Option<u64>
+    /// Elapsed nanoseconds since this chunk became visible (for subtle entrance motion).
+    pub since_show_ns: u64
+}
+
+priv const CAPTION_MAX_LINES_CAP: u64 = 8
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn is_ws_scalar(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 11u32 || c == 12u32
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Collapses ASCII whitespace/newlines into single spaces and trims both ends so embedded
+/// line breaks can never break punctuation checks or subtitle cue blocks.
+priv fn sanitize_inline_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pending_space = false
+    let emitted_any = false
+    for c: u32 in raw.chars() {
+        if is_ws_scalar(c) {
+            if emitted_any { pending_space = true }
+            continue
+        }
+        if pending_space {
+            out.push_byte(32u8)
+            pending_space = false
+        }
+        push_utf8_scalar(mut out, c)
+        emitted_any = true
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => raw.trim()
+    }
+}
+
+priv fn is_trailing_punct(c: u32) -> bool {
+    c == 46u32 || c == 44u32 || c == 33u32 || c == 63u32 || c == 59u32 || c == 58u32
+}
+
+priv fn ends_with_hard_punct(text: str) -> bool {
+    let last: u32 = 0u32
+    for c: u32 in text.chars() { last = c }
+    last == 46u32 || last == 33u32 || last == 63u32
+}
+
+priv fn ends_with_soft_punct(text: str) -> bool {
+    let last: u32 = 0u32
+    for c: u32 in text.chars() { last = c }
+    last == 44u32 || last == 59u32 || last == 58u32 || last == 0x2014u32
+}
+
+priv fn uppercase_scalar(c: u32) -> u32 {
+    if c >= 97u32 && c <= 122u32 { return c - 32u32 }
+    // Common Polish & German lowercase diacritics.
+    if c == 0x0105u32 { return 0x0104u32 } // ą -> Ą
+    if c == 0x0107u32 { return 0x0106u32 } // ć -> Ć
+    if c == 0x0119u32 { return 0x0118u32 } // ę -> Ę
+    if c == 0x0142u32 { return 0x0141u32 } // ł -> Ł
+    if c == 0x0144u32 { return 0x0143u32 } // ń -> Ń
+    if c == 0x00F3u32 { return 0x00D3u32 } // ó -> Ó
+    if c == 0x015Bu32 { return 0x015Au32 } // ś -> Ś
+    if c == 0x017Au32 { return 0x0179u32 } // ź -> Ź
+    if c == 0x017Cu32 { return 0x017Bu32 } // ż -> Ż
+    if c == 0x00E4u32 { return 0x00C4u32 } // ä -> Ä
+    if c == 0x00F6u32 { return 0x00D6u32 } // ö -> Ö
+    if c == 0x00FCu32 { return 0x00DCu32 } // ü -> Ü
+    c
+}
+
+priv fn format_display_word(clean: str, opts: CaptionChunkOptions) -> str {
+    let cps: Vec<u32> = []
+    for c: u32 in clean.chars() { cps.push(c) }
+    let end = cps.len()
+    if opts.strip_punctuation {
+        while end > 0 && is_trailing_punct(cps[end - 1]) { end -= 1 }
+    }
+    let out = std.bytes.Bytes.with_capacity(clean.len() + 4)
+    for i in 0..end {
+        if opts.uppercase && cps[i] == 0x00DFu32 {
+            // Standard German sharp-s uppercase expansion (`Straße` -> `STRASSE`).
+            out.push_byte(83u8)
+            out.push_byte(83u8)
+        } else {
+            let cp = if opts.uppercase { uppercase_scalar(cps[i]) } else { cps[i] }
+            push_utf8_scalar(mut out, cp)
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => clean.clone()
+    }
+}
+
+priv fn is_single_letter_word(word: str) -> bool {
+    let letters: u64 = 0
+    for c: u32 in word.chars() {
+        if is_trailing_punct(c) { continue }
+        letters += 1
+        if letters > 1 { return false }
+    }
+    letters == 1
+}
+
+priv fn span_char_len(lengths: [u64], lo: u64, hi: u64) -> u64 {
+    if hi <= lo { return 0 }
+    let sum: u64 = 0
+    for i in lo..hi { sum = std.u64.saturating_add(sum, lengths[i]) }
+    std.u64.saturating_add(sum, hi - lo - 1)
+}
+
+priv fn join_display_span(words: [str], lo: u64, hi: u64) -> str {
+    let out = ""
+    for i in lo..hi {
+        if i > lo { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+/// Exact greedy line-count check: a word list admits a `<= max_lines` wrapping with every
+/// multi-word line `<= max_chars` iff greedy packing uses `<= max_lines` lines.
+priv fn fits_within_lines(lengths: [u64], next_len: u64, max_chars: u64, max_lines: u64) -> bool {
+    let lines: u64 = 1
+    let cur: u64 = 0
+    for i in 0..lengths.len {
+        let wl = lengths[i]
+        if cur == 0 {
+            cur = wl
+        } else if std.u64.saturating_add(cur, std.u64.saturating_add(1, wl)) <= max_chars {
+            cur += 1 + wl
+        } else {
+            lines += 1
+            if lines > max_lines { return false }
+            cur = wl
+        }
+    }
+    if cur == 0 { return true }
+    if std.u64.saturating_add(cur, std.u64.saturating_add(1, next_len)) <= max_chars {
+        lines <= max_lines
+    } else {
+        lines + 1 <= max_lines
+    }
+}
+
+priv fn clamped_sq_diff(len: u64, target: u64) -> i64 {
+    let d = if len >= target { len - target } else { target - len }
+    let capped = if d > 10_000 { 10_000i64 } else { d.to_i64() }
+    capped * capped
+}
+
+priv fn greedy_wrap_fallback(display_words: [str], lengths: [u64], max_chars: u64) -> (Vec<str>, Vec<u64>) {
+    let lines: Vec<str> = []
+    let counts: Vec<u64> = []
+    let n = display_words.len
+    let start: u64 = 0
+    while start < n {
+        let end = start + 1
+        let cur = lengths[start]
+        while end < n && std.u64.saturating_add(cur, std.u64.saturating_add(1, lengths[end])) <= max_chars {
+            cur += 1 + lengths[end]
+            end += 1
+        }
+        lines.push(join_display_span(display_words, start, end))
+        counts.push(end - start)
+        start = end
+    }
+    (lines, counts)
+}
+
+/// Splits a chunk's words across `1..=max_lines` using dynamic programming so every multi-word
+/// line stays strictly `<= max_chars`, single-letter conjunctions never hang at the end of a
+/// non-final line (+10000), final-line orphans on 3+ word chunks are penalized (+400), and
+/// soft punctuation breaks are preferred (-150).
+priv fn wrap_chunk_lines(
+    raw_words: [CaptionWord],
+    display_words: [str],
+    max_chars: u64,
+    max_lines_in: u64,
+) -> (Vec<str>, Vec<u64>) {
+    let n = display_words.len
+    if n == 0 { return ([], []) }
+    let max_lines = std.num.min<u64>(std.num.max<u64>(max_lines_in, 1), CAPTION_MAX_LINES_CAP)
+    let lengths: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { lengths.push(count_chars(display_words[i])) }
+    let total_len = span_char_len(lengths.view_of(), 0, n)
+    if max_lines <= 1 || n == 1 || total_len <= max_chars {
+        return ([join_display_span(display_words, 0, n)], [n])
+    }
+
+    let inf: i64 = 1_000_000_000_000
+    let target = total_len / max_lines
+    let stride = n + 1
+    let dp: Vec<i64> = Vec.filled((max_lines + 1) * stride, inf)
+    let prev: Vec<u64> = Vec.filled((max_lines + 1) * stride, 0)
+    dp[0] = 0
+    for line in 1..=max_lines {
+        for j in line..=n {
+            for i in (line - 1)..j {
+                let base = dp[(line - 1) * stride + i]
+                if base >= inf / 2 { continue }
+                let len = span_char_len(lengths.view_of(), i, j)
+                // Hard constraint: multi-word lines must never exceed max_chars.
+                if len > max_chars && (j - i) > 1 { continue }
+                let cost = base + clamped_sq_diff(len, target)
+                if j < n && is_single_letter_word(display_words[j - 1]) { cost += 10_000 }
+                if j == n && line > 1 && n >= 3 && (j - i) == 1 { cost += 400 }
+                if j < n && ends_with_soft_punct(raw_words[j - 1].text) { cost -= 150 }
+                if cost < dp[line * stride + j] {
+                    dp[line * stride + j] = cost
+                    prev[line * stride + j] = i
+                }
+            }
+        }
+    }
+    let best_lines: u64 = 0
+    let best_total = inf
+    for line in 1..=max_lines {
+        let c = dp[line * stride + n]
+        if c < best_total { best_total = c; best_lines = line }
+    }
+    if best_lines == 0 {
+        return greedy_wrap_fallback(display_words, lengths.view_of(), max_chars)
+    }
+    let cuts: Vec<u64> = Vec.filled(best_lines + 1, 0)
+    cuts[best_lines] = n
+    let cur = n
+    for step in 0..best_lines {
+        let l = best_lines - step
+        let p = prev[l * stride + cur]
+        cuts[l - 1] = p
+        cur = p
+    }
+    let lines_out: Vec<str> = Vec.with_capacity(best_lines)
+    let counts_out: Vec<u64> = Vec.with_capacity(best_lines)
+    for l in 0..best_lines {
+        lines_out.push(join_display_span(display_words, cuts[l], cuts[l + 1]))
+        counts_out.push(cuts[l + 1] - cuts[l])
+    }
+    (lines_out, counts_out)
+}
+
+priv fn finalize_chunk(move raw_words: Vec<CaptionWord>, move display_words: Vec<str>, max_chars: u64, max_lines: u64) -> CaptionChunk {
+    let start_ns = raw_words[0].start_ns
+    let end_ns = raw_words[0].end_ns
+    for i in 1..raw_words.len() {
+        if raw_words[i].end_ns > end_ns { end_ns = raw_words[i].end_ns }
+    }
+    let (lines, line_word_counts) = wrap_chunk_lines(raw_words.view_of(), display_words.view_of(), max_chars, max_lines)
+    CaptionChunk { words: move raw_words, display_words: move display_words, lines, line_word_counts, start_ns, end_ns }
+}
+
+priv fn normalize_and_sort_words(words: [CaptionWord]) -> Vec<CaptionWord> {
+    let out: Vec<CaptionWord> = Vec.with_capacity(words.len)
+    for i in 0..words.len {
+        let w = words[i]
+        let clean = sanitize_inline_text(w.text)
+        if clean.len() == 0 || w.end_ns <= w.start_ns { continue }
+        let item = CaptionWord { text: clean, start_ns: w.start_ns, end_ns: w.end_ns }
+        // Stable insertion by (start_ns, end_ns): O(n) on already-sorted speech alignments.
+        let pos = out.len()
+        out.push(move item)
+        while pos > 0 {
+            let out_of_order = out[pos].start_ns < out[pos - 1].start_ns
+                || (out[pos].start_ns == out[pos - 1].start_ns && out[pos].end_ns < out[pos - 1].end_ns)
+            if !out_of_order { break }
+            let a = out[pos - 1].clone()
+            let b = out[pos].clone()
+            out[pos - 1] = b
+            out[pos] = a
+            pos -= 1
+        }
+    }
+    out
+}
+
+/// Groups timed words into balanced caption chunks respecting strict line-fit budgets,
+/// speech pauses, sentence boundaries, and hanging-word / orphan penalties.
+pub fn group_caption_chunks(words: [CaptionWord], options: CaptionChunkOptions = CaptionChunkOptions {}) -> Vec<CaptionChunk> {
+    let max_chars: u64 = if options.max_chars_per_line == 0u32 { 40 } else { options.max_chars_per_line.to_u64() }
+    let max_lines: u64 = std.num.min<u64>(
+        if options.max_lines == 0u32 { 2 } else { options.max_lines.to_u64() },
+        CAPTION_MAX_LINES_CAP,
+    )
+    let budget = std.u64.saturating_mul(max_chars, max_lines)
+    let sorted = normalize_and_sort_words(words)
+
+    let out: Vec<CaptionChunk> = []
+    let cur_raw: Vec<CaptionWord> = []
+    let cur_disp: Vec<str> = []
+    let cur_lens: Vec<u64> = []
+    let cur_chars: u64 = 0
+
+    for i in 0..sorted.len() {
+        let w = sorted[i]
+        let disp = format_display_word(w.text, options)
+        if disp.len() == 0 { continue }
+        let w_len = count_chars(disp)
+
+        if cur_raw.len() > 0 {
+            let prev = cur_raw[cur_raw.len() - 1]
+            let gap = if w.start_ns > prev.end_ns { w.start_ns - prev.end_ns } else { 0 }
+            let pause_break = gap > options.max_gap_ns
+            let hard_punct = ends_with_hard_punct(prev.text)
+            let fits_lines = fits_within_lines(cur_lens.view_of(), w_len, max_chars, max_lines)
+            let soft_near_full = ends_with_soft_punct(prev.text)
+                && std.u64.saturating_mul(cur_chars, 10) >= std.u64.saturating_mul(budget, 7)
+
+            if pause_break || hard_punct || !fits_lines || soft_near_full {
+                out.push(finalize_chunk(move cur_raw, move cur_disp, max_chars, max_lines))
+                cur_raw = []
+                cur_disp = []
+                cur_lens = []
+                cur_chars = 0
+            }
+        }
+        if cur_raw.len() > 0 { cur_chars = std.u64.saturating_add(cur_chars, 1) }
+        cur_chars = std.u64.saturating_add(cur_chars, w_len)
+        cur_raw.push(CaptionWord { text: w.text.clone(), start_ns: w.start_ns, end_ns: w.end_ns })
+        cur_disp.push(move disp)
+        cur_lens.push(w_len)
+    }
+
+    if cur_raw.len() > 0 {
+        out.push(finalize_chunk(move cur_raw, move cur_disp, max_chars, max_lines))
+    }
+    out
+}
+
+priv fn caption_chunk_valid(ch: CaptionChunk) -> bool {
+    ch.lines.len() > 0 && ch.end_ns > ch.start_ns
+}
+
+/// Computes `chunks[idx]`'s effective display start after `lead_ns` anticipation, clamped so
+/// an early chunk's lead-in never cuts into the previous valid chunk's spoken `[start_ns, end_ns)` span.
+priv fn effective_chunk_start_ns(chunks: [CaptionChunk], idx: u64, lead_ns: u64) -> u64 {
+    let raw = std.u64.saturating_sub(chunks[idx].start_ns, lead_ns)
+    let k = idx
+    while k > 0 {
+        k -= 1
+        if !caption_chunk_valid(chunks[k]) { continue }
+        let prev_end = chunks[k].end_ns
+        let min_allowed = std.num.min<u64>(chunks[idx].start_ns, prev_end)
+        return if raw < min_allowed { min_allowed } else { raw }
+    }
+    raw
+}
+
+priv fn chunk_window_ns(chunks: [CaptionChunk], idx: u64, options: CaptionChunkOptions) -> (u64, u64) {
+    let ch = chunks[idx]
+    let show_start = effective_chunk_start_ns(chunks, idx, options.lead_ns)
+    let raw_end = std.u64.saturating_add(ch.end_ns, options.linger_ns)
+    let show_end = raw_end
+    for j in (idx + 1)..chunks.len {
+        if !caption_chunk_valid(chunks[j]) { continue }
+        let next_start = effective_chunk_start_ns(chunks, j, options.lead_ns)
+        if next_start < show_end { show_end = next_start }
+        break
+    }
+    let clamped_end = if show_end < show_start { show_start } else { show_end }
+    (show_start, clamped_end)
+}
+
+/// Returns the active caption chunk and spoken-word index at `t_ns`, if any.
+pub fn caption_at(
+    chunks: [CaptionChunk],
+    t_ns: u64,
+    options: CaptionChunkOptions = CaptionChunkOptions {},
+) -> Option<ActiveCaptionChunk> {
+    for i in 0..chunks.len {
+        let ch = chunks[i]
+        if !caption_chunk_valid(ch) { continue }
+        let (show_start, show_end) = chunk_window_ns(chunks, i, options)
+        if t_ns >= show_start && t_ns < show_end {
+            let active_idx: Option<u64> = .None
+            for wi in 0..ch.words.len() {
+                let w = ch.words[wi]
+                if t_ns >= w.start_ns && t_ns < w.end_ns {
+                    active_idx = .Some(wi)
+                }
+            }
+            return .Some(ActiveCaptionChunk {
+                chunk_index: i
+                chunk: ch.clone()
+                active_word_index: active_idx
+                since_show_ns: t_ns - show_start
+            })
+        }
+    }
+    .None
+}
+
+/// Converts DP-wrapped `CaptionChunk`s into upstream `CaptionCue`s with clamped lead/linger
+/// display windows, explicit line breaks in `text`, and display-transformed `words` so they
+/// feed directly into `format_srt`, `format_vtt`, or `draw_captions`.
+pub fn caption_chunks_to_cues(
+    chunks: [CaptionChunk],
+    options: CaptionChunkOptions = CaptionChunkOptions {},
+) -> Vec<CaptionCue> {
+    let cues: Vec<CaptionCue> = Vec.with_capacity(chunks.len)
+    for i in 0..chunks.len {
+        let ch = chunks[i]
+        if !caption_chunk_valid(ch) { continue }
+        let (show_start, show_end) = chunk_window_ns(chunks, i, options)
+        if show_end <= show_start { continue }
+        let text = ""
+        for li in 0..ch.lines.len() {
+            if li > 0 { text.push("\n") }
+            text.push(ch.lines[li])
+        }
+        let words: Vec<CaptionWord> = Vec.with_capacity(ch.words.len())
+        for wi in 0..ch.words.len() {
+            let w = ch.words[wi]
+            let disp = if wi < ch.display_words.len() { ch.display_words[wi].clone() } else { w.text.clone() }
+            words.push(CaptionWord { text: disp, start_ns: w.start_ns, end_ns: w.end_ns })
+        }
+        cues.push(CaptionCue { start_ns: show_start, end_ns: show_end, words, text })
+    }
+    cues
+}
