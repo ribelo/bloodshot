@@ -3,6 +3,8 @@
 #include <math.h>
 static const char geometry_shader[] = {
 #embed "geometry.wgsl.inc"
+    ,
+#embed "coverage.wgsl.inc"
     , 0};
 typedef struct {
   void *vertices;

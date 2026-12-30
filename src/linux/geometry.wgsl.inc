@@ -54,18 +54,6 @@ struct Sprite {
 }
 // The large ring has the same 64-byte TriInst records and fill convention
 // as the ordinary UI. Fetch packed half4s as bits, never as float colors.
-struct Corner {
-    @builtin(position) pos:vec4f,
-    @location(0) ink:vec4f,
-}
-@group(0) @binding(4) var<storage,read> packed:array<vec2u>;
-@vertex fn triangle(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Corner {
-    let pt=bitcast<vec2f>(packed[8u*i+v]);
-    let c=packed[8u*i+3u+v];
-    let xy=pt/g.view.xy*vec2f(2,-2)+vec2f(-1,1);
-    return Corner(vec4f(xy,0,1),vec4f(unpack2x16float(c.x),unpack2x16float(c.y)));
-}
-@fragment fn triangle_color(in:Corner)->@location(0) vec4f {return in.ink;}
 
 struct Image { rect:vec4f, clip:vec4f, uv:vec4f, tint:vec2u, id:vec2u }
 @group(0) @binding(5) var<storage,read> image:Image;
@@ -87,4 +75,21 @@ struct Image { rect:vec4f, clip:vec4f, uv:vec4f, tint:vec2u, id:vec2u }
     let value=mix(mix(textureLoad(plate,q,0),textureLoad(plate,vec2i(r.x,q.y),0),f.x),
                   mix(textureLoad(plate,vec2i(q.x,r.y),0),textureLoad(plate,r,0),f.x),f.y);
     return value*vec4f(unpack2x16float(image.tint.x),unpack2x16float(image.tint.y));
+}
+struct TriInst {
+    a:vec2f, b:vec2f, c:vec2f, ink_a:vec2u, ink_b:vec2u, ink_c:vec2u, info:vec4u,
+}
+fn f16x4(v:vec2u)->vec4f { return vec4f(unpack2x16float(v.x),unpack2x16float(v.y)); }
+struct Corner {
+    @builtin(position) pos:vec4f,
+    @location(0) @interpolate(flat) index:u32,
+}
+@group(0) @binding(4) var<storage,read> packed:array<TriInst>;
+@vertex fn triangle(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Corner {
+    let pt=ink_vertex(packed[i],v,g.view.xy);
+    let xy=pt/g.view.xy*vec2f(2,-2)+vec2f(-1,1);
+    return Corner(vec4f(xy,0,1),i);
+}
+@fragment fn triangle_color(in:Corner)->@location(0) vec4f {
+    return ink_fragment(packed[in.index],in.pos.xy,1.0,1.0);
 }

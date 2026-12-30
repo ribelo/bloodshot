@@ -81,6 +81,7 @@ uint64_t bloodshot_canvas_last_error(uint8_t *p, uint64_t n) {
   return bs_err_copy(frame.error, sizeof frame.error, p, n);
 }
 #include "canvas_wgpu_shared.h"
+#include "coverage.h"
 #include "geometry.h"
 static void drop_pictures(void) {
   for (unsigned i = 0; i < ChildMax; ++i) {
@@ -268,15 +269,14 @@ void bloodshot_canvas_4x_flush(uint64_t id, const QuadInst *quads,
                                   const StrokeInst *strokes, uint64_t ns,
                                   const ImageInst *images, uint64_t nm,
                                   const ClipRect *clips, uint64_t nc) {
-  if (!high || id != generation)
-    return;
   (void)icons;
-  if (ni) {
-    fail("4x icon batches unsupported");
-    return;
+  if (!id || !high || id != generation || ni) {
+    frame.aborted = true;
+    fail(ni ? "4x icon batches unsupported" : "invalid 4x canvas");
+  } else {
+    ui_gpu_render_scene(high, tris, nt, quads, nq, runs, nr, text, len,
+                        strokes, ns, images, nm, clips, nc, 0);
   }
-  ui_gpu_render_scene(high, tris, nt, quads, nq, runs, nr, text, len, strokes,
-                      ns, images, nm, clips, nc, 0);
   bloodshot_canvas_ui_done();
 }
 static bool arm(void) {
