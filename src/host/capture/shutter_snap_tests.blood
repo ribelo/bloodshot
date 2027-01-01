@@ -45,6 +45,9 @@ test "bloodshot.shutter: copy_probe_snap grows all snapshot buffers cold and sta
     for i in 0u64..64u64 {
         src.images.push(ProbeRect { x: i.to_f32(), y: 0.0, w: 4.0, h: 4.0, visible: true })
     }
+    for i in 0u64..256u64 {
+        src.tri_groups.push(ProbeRect { x: i.to_f32(), y: 1.0, w: 12.0, h: 8.0, visible: true })
+    }
     for i in 0u64..4096u64 {
         let f = i.to_f32()
         src.tris.push(ProbeTri { ax: f, ay: 0.0, bx: f + 1.0, by: 0.0, cx: f, cy: 1.0, visible: true })
@@ -60,6 +63,7 @@ test "bloodshot.shutter: copy_probe_snap grows all snapshot buffers cold and sta
     assert dst.runs.len() == 300 && dst.runs[299].x == 299.0
     assert dst.icons.len() == 128 && dst.icons[127].x == 127.0
     assert dst.images.len() == 64 && dst.images[63].x == 63.0
+    assert dst.tri_groups.len() == 256 && dst.tri_groups[255].x == 255.0
     assert dst.tris.len() == 4096 && dst.tris[4095].ax == 4095.0
     assert dst.strokes.len() == 512 && dst.strokes[511].x0 == 511.0
     assert dst.stamps.len() == 512 && dst.stamps[511].x == 511.0
@@ -244,4 +248,53 @@ test "bloodshot.shutter: record_probe_snap maps only stage image/tri tails and g
     for _ in 0..2 { st.tris.push(tr) }
     record_probe_snap(shown, fb, st, mut snap)
     assert snap.images[1].x == 10.0 && snap.tris[1].ax == 10.0
+}
+
+@derive(Copy)
+priv enum TriGroupProbeMode { ClippedTinyMove, ClippedFastMove, OffscreenWrap, LayerTriMove }
+
+impl Painter for TriGroupProbeMode {
+    fn draw(mode: TriGroupProbeMode, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let t = secs(s.t_ns)
+        let ink = ui.Color.from_rgb(0xe04040u32, 1.0)
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        match mode {
+            .ClippedTinyMove | .ClippedFastMove => {
+                let speed: f32 = if mode is .ClippedFastMove { 2400.0 } else { 4.0 }
+                let cx = 240.0 + t * speed
+                let rot = t * 6.0
+                let clip = ShapePath.ellipse(ui.canvas.Pt.new(cx, 220.0), ui.canvas.Pt.new(120.0, 120.0))
+                st.clip_path_begin(clip)
+                st.fill_shape(ShapePath.polystar(PolyStar { center: ui.canvas.Pt.new(cx, 220.0), outer_radius: 130.0, inner_radius: 56.0, rotation: rot }), ink, 1.0)
+                st.clip_path_end()
+                st.tri(ui.engine.tri_solid(520.0, 120.0, 620.0, 120.0, 570.0, 220.0, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+            }
+            .OffscreenWrap => {
+                let x = if (s.t_ns / 1_000_000) % 2 == 0 { -240.0f32 } else { 1180.0f32 }
+                st.tri(ui.engine.tri_solid(x, 40.0, x + 30.0, 40.0, x + 15.0, 70.0, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+            }
+            .LayerTriMove => {
+                st.layer_begin(v, bloodshot.gpu.LayerTransform.identity().moved(t * 2400.0, 0.0))
+                st.tri(ui.engine.tri_solid(40.0, 40.0, 90.0, 40.0, 65.0, 90.0, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+                st.layer_end(v)
+            }
+        }
+    }
+}
+
+priv fn probe_tri_group_mode(mode: TriGroupProbeMode) -> SubSamples {
+    let spec = CanvasSpec { width_px: EvenPx(960u32), height_px: EvenPx(540u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+    let scene = Scene<TriGroupProbeMode> {
+        title: "trigroup", spec, duration_ns: NS_PER_S, rig: mode,
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+    }
+    let probe = AdaptiveProbe.new(scene.tl, spec)
+    choose_adaptive_samples(scene, spec, 4, 60, SfText {}, mut probe)
+}
+
+test "bloodshot.shutter: clipped tri_groups ignore internal scanline topology flips and honor off-screen and layer transforms" {
+    assert probe_tri_group_mode(.ClippedTinyMove) == 1u8
+    assert probe_tri_group_mode(.ClippedFastMove) == 16u8
+    assert probe_tri_group_mode(.OffscreenWrap) == 1u8
+    assert probe_tri_group_mode(.LayerTriMove) == 16u8
 }

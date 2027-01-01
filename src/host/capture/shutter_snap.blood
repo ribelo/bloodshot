@@ -48,6 +48,7 @@ priv struct ProbeRect {
     w: f32
     h: f32
     visible: bool
+    on_screen: bool = true
 }
 
 @derive(Copy)
@@ -59,6 +60,7 @@ priv struct ProbeTri {
     cx: f32
     cy: f32
     visible: bool
+    on_screen: bool = true
 }
 
 @derive(Copy)
@@ -81,6 +83,7 @@ priv struct ProbeSnap {
     runs: Vec<ProbeRect>
     icons: Vec<ProbeRect>
     images: Vec<ProbeRect>
+    tri_groups: Vec<ProbeRect>
     tris: Vec<ProbeTri>
     strokes: Vec<ProbeStroke>
     stamps: Vec<ui.canvas.Pt>
@@ -94,6 +97,7 @@ priv fn probe_snap_new() -> ProbeSnap {
         runs: Vec.with_capacity(128)
         icons: Vec.with_capacity(32)
         images: Vec.with_capacity(16)
+        tri_groups: Vec.with_capacity(128)
         tris: Vec.with_capacity(64)
         strokes: Vec.with_capacity(64)
         stamps: Vec.with_capacity(128)
@@ -107,6 +111,7 @@ priv fn clear_probe_snap(mut s: ProbeSnap) {
     s.runs.clear()
     s.icons.clear()
     s.images.clear()
+    s.tri_groups.clear()
     s.tris.clear()
     s.strokes.clear()
     s.stamps.clear()
@@ -127,6 +132,7 @@ priv fn copy_probe_snap(src: ProbeSnap, mut dst: ProbeSnap) {
     copy_probe_vec(src.runs, mut dst.runs)
     copy_probe_vec(src.icons, mut dst.icons)
     copy_probe_vec(src.images, mut dst.images)
+    copy_probe_vec(src.tri_groups, mut dst.tri_groups)
     copy_probe_vec(src.tris, mut dst.tris)
     copy_probe_vec(src.strokes, mut dst.strokes)
     copy_probe_vec(src.stamps, mut dst.stamps)
@@ -271,24 +277,102 @@ priv fn record_probe_snap(shown: ui.engine.Shown, fb: ui.engine.FrameBuffers, st
         let vis = im.image != 0u32 && la > 0.0 && ta * la > 0.004 && r.w > 0.001 && r.h > 0.001
         out.images.push(ProbeRect { x: r.x, y: r.y, w: r.w, h: r.h, visible: vis })
     }
-    let tri_base = if fb.tris.len() >= stage.tris.len() { fb.tris.len() - stage.tris.len() } else { fb.tris.len() }
-    for i in 0..fb.tris.len() {
+    let vw = stage.canvas.w
+    let vh = stage.canvas.h
+    let total_tris = fb.tris.len()
+    let stage_tris = if total_tris >= stage.tris.len() { stage.tris.len() } else { 0 }
+    let tri_base = total_tris - stage_tris
+    for i in 0..tri_base {
         let t = fb.tris[i]
-        let a = std.simd.f32x2.to_array(t.a)
-        let b = std.simd.f32x2.to_array(t.b)
-        let c = std.simd.f32x2.to_array(t.c)
         let ia = std.simd.f16x4.to_array(t.ink_a)[3].to_f32()
         let ib = std.simd.f16x4.to_array(t.ink_b)[3].to_f32()
         let ic_a = std.simd.f16x4.to_array(t.ink_c)[3].to_f32()
-        let layer: Option<u64> = if i >= tri_base { owning_stage_layer(stage.layers, i - tri_base, false) } else { .None }
-        let la = layer_probe_opacity(stage.layers, layer)
-        let (ax, ay) = map_layer_point(stage.layers, layer, a[0], a[1])
-        let (bx, by) = map_layer_point(stage.layers, layer, b[0], b[1])
-        let (cx, cy) = map_layer_point(stage.layers, layer, c[0], c[1])
-        out.tris.push(ProbeTri {
-            ax, ay, bx, by, cx, cy,
-            visible: la > 0.0 && (ia * la > 0.004 || ib * la > 0.004 || ic_a * la > 0.004),
-        })
+        if ia > 0.004 || ib > 0.004 || ic_a > 0.004 {
+            let a = std.simd.f32x2.to_array(t.a)
+            let b = std.simd.f32x2.to_array(t.b)
+            let c = std.simd.f32x2.to_array(t.c)
+            let min_x = std.f32.min(a[0], std.f32.min(b[0], c[0]))
+            let max_x = std.f32.max(a[0], std.f32.max(b[0], c[0]))
+            let min_y = std.f32.min(a[1], std.f32.min(b[1], c[1]))
+            let max_y = std.f32.max(a[1], std.f32.max(b[1], c[1]))
+            let on_scr = max_x > 0.0 && min_x < vw && max_y > 0.0 && min_y < vh
+            out.tris.push(ProbeTri { ax: a[0], ay: a[1], bx: b[0], by: b[1], cx: c[0], cy: c[1], visible: true, on_screen: on_scr })
+        } else {
+            out.tris.push(ProbeTri { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, cx: 0.0, cy: 0.0, visible: false, on_screen: false })
+        }
+    }
+    let groups = stage.tri_groups.view_of()
+    let layers = stage.layers.view_of()
+    let gi: u64 = 0
+    let si: u64 = 0
+    let li_cur: u64 = 0
+    while si < stage_tris {
+        while gi < groups.len && groups[gi].hi.to_u64() <= si { gi += 1 }
+        while li_cur < layers.len && layers[li_cur].tri_hi <= si { li_cur += 1 }
+        let layer: Option<u64> = if li_cur < layers.len && si >= layers[li_cur].tri_lo && si < layers[li_cur].tri_hi {
+            .Some(li_cur)
+        } else {
+            .None
+        }
+        let la = layer_probe_opacity(layers, layer)
+        if gi < groups.len && groups[gi].lo.to_u64() <= si {
+            let hi = std.num.min<u64>(groups[gi].hi.to_u64(), stage_tris)
+            let any = false
+            let gx0: f32 = 1.0e30
+            let gy0: f32 = 1.0e30
+            let gx1: f32 = -1.0e30
+            let gy1: f32 = -1.0e30
+            if la > 0.0 {
+                for k in si..hi {
+                    let t = fb.tris[tri_base + k]
+                    let ia = std.simd.f16x4.to_array(t.ink_a)[3].to_f32()
+                    let ib = std.simd.f16x4.to_array(t.ink_b)[3].to_f32()
+                    let ic_a = std.simd.f16x4.to_array(t.ink_c)[3].to_f32()
+                    if !(ia * la > 0.004 || ib * la > 0.004 || ic_a * la > 0.004) { continue }
+                    let a = std.simd.f32x2.to_array(t.a)
+                    let b = std.simd.f32x2.to_array(t.b)
+                    let c = std.simd.f32x2.to_array(t.c)
+                    let (ax, ay) = map_layer_point(layers, layer, a[0], a[1])
+                    let (bx, by) = map_layer_point(layers, layer, b[0], b[1])
+                    let (cx, cy) = map_layer_point(layers, layer, c[0], c[1])
+                    gx0 = std.f32.min(gx0, std.f32.min(ax, std.f32.min(bx, cx)))
+                    gy0 = std.f32.min(gy0, std.f32.min(ay, std.f32.min(by, cy)))
+                    gx1 = std.f32.max(gx1, std.f32.max(ax, std.f32.max(bx, cx)))
+                    gy1 = std.f32.max(gy1, std.f32.max(ay, std.f32.max(by, cy)))
+                    any = true
+                }
+            }
+            if any {
+                let on_scr = gx1 > 0.0 && gx0 < vw && gy1 > 0.0 && gy0 < vh
+                out.tri_groups.push(ProbeRect { x: gx0, y: gy0, w: gx1 - gx0, h: gy1 - gy0, visible: true, on_screen: on_scr })
+            } else {
+                out.tri_groups.push(ProbeRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, visible: false, on_screen: false })
+            }
+            si = hi
+            gi += 1
+            continue
+        }
+        let t = fb.tris[tri_base + si]
+        let ia = std.simd.f16x4.to_array(t.ink_a)[3].to_f32()
+        let ib = std.simd.f16x4.to_array(t.ink_b)[3].to_f32()
+        let ic_a = std.simd.f16x4.to_array(t.ink_c)[3].to_f32()
+        if la > 0.0 && (ia * la > 0.004 || ib * la > 0.004 || ic_a * la > 0.004) {
+            let a = std.simd.f32x2.to_array(t.a)
+            let b = std.simd.f32x2.to_array(t.b)
+            let c = std.simd.f32x2.to_array(t.c)
+            let (ax, ay) = map_layer_point(layers, layer, a[0], a[1])
+            let (bx, by) = map_layer_point(layers, layer, b[0], b[1])
+            let (cx, cy) = map_layer_point(layers, layer, c[0], c[1])
+            let min_x = std.f32.min(ax, std.f32.min(bx, cx))
+            let max_x = std.f32.max(ax, std.f32.max(bx, cx))
+            let min_y = std.f32.min(ay, std.f32.min(by, cy))
+            let max_y = std.f32.max(ay, std.f32.max(by, cy))
+            let on_scr = max_x > 0.0 && min_x < vw && max_y > 0.0 && min_y < vh
+            out.tris.push(ProbeTri { ax, ay, bx, by, cx, cy, visible: true, on_screen: on_scr })
+        } else {
+            out.tris.push(ProbeTri { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, cx: 0.0, cy: 0.0, visible: false, on_screen: false })
+        }
+        si += 1
     }
     for i in 0..fb.strokes.len() {
         let s = fb.strokes[i]
@@ -413,19 +497,37 @@ priv fn max_snap_disp_pt(a: ProbeSnap, b: ProbeSnap) -> f32 {
             if d > best { best = d }
         }
     }
+    if a.tri_groups.len() == b.tri_groups.len() {
+        for i in 0..a.tri_groups.len() {
+            let p = a.tri_groups[i]
+            let q = b.tri_groups[i]
+            if p.visible && q.visible && (p.on_screen || q.on_screen) {
+                let d = rect_max_corner_disp(ui.Rect.new(p.x, p.y, p.w, p.h), ui.Rect.new(q.x, q.y, q.w, q.h))
+                if d > best { best = d }
+            }
+        }
+    }
     if a.tris.len() == b.tris.len() {
+        let best2 = best * best
         for i in 0..a.tris.len() {
             let p = a.tris[i]
             let q = b.tris[i]
-            if p.visible && q.visible {
-                let d0 = pt_disp(p.ax, p.ay, q.ax, q.ay)
-                let d1 = pt_disp(p.bx, p.by, q.bx, q.by)
-                let d2 = pt_disp(p.cx, p.cy, q.cx, q.cy)
-                if d0 > best { best = d0 }
-                if d1 > best { best = d1 }
-                if d2 > best { best = d2 }
+            if p.visible && q.visible && (p.on_screen || q.on_screen) {
+                let dx0 = q.ax - p.ax
+                let dy0 = q.ay - p.ay
+                let d0 = dx0 * dx0 + dy0 * dy0
+                let dx1 = q.bx - p.bx
+                let dy1 = q.by - p.by
+                let d1 = dx1 * dx1 + dy1 * dy1
+                let dx2 = q.cx - p.cx
+                let dy2 = q.cy - p.cy
+                let d2 = dx2 * dx2 + dy2 * dy2
+                if d0 > best2 { best2 = d0 }
+                if d1 > best2 { best2 = d1 }
+                if d2 > best2 { best2 = d2 }
             }
         }
+        if best2 > best * best { best = std.f32.sqrt(best2) }
     }
     if a.strokes.len() == b.strokes.len() {
         for i in 0..a.strokes.len() {
