@@ -468,10 +468,33 @@ check_linux_stamps_routes_c() (
   echo "linux stamps/routes C23: 2 harnesses passed"
 )
 
-# Vendored pkg/ui headers stay byte-identical to the pinned pkg/ui snapshot when present.
+# Vendored ui headers stay byte-identical to the locked ui package when fetched.
 check_vendor_ui() {
-  if [[ ! -d "$ROOT/pkg/ui" ]]; then
-    echo "vendor ui: skipped (pkg/ui not present)"
+  local ui_hash ui_dir="" cand
+  ui_hash="$(awk '
+    /name:[[:space:]]*"ui"/ { in_ui = 1; next }
+    in_ui && /hash:[[:space:]]*"blake3:/ {
+      sub(/.*blake3:/, ""); sub(/".*/, ""); print; exit
+    }
+    in_ui && /^[[:space:]]*}/ { in_ui = 0 }
+  ' "$ROOT/package.lock" 2>/dev/null || true)"
+  if [[ -n "$ui_hash" ]]; then
+    for cand in \
+      "${BLOOD_PKG_CACHE:-}" \
+      "${BLOOD_CACHE_DIR:+${BLOOD_CACHE_DIR}/pkgs}" \
+      "${XDG_CACHE_HOME:+${XDG_CACHE_HOME}/blood/v1/pkgs}" \
+      "${HOME:+${HOME}/.cache/blood/v1/pkgs}"; do
+      if [[ -n "$cand" && -d "$cand/$ui_hash" ]]; then
+        ui_dir="$cand/$ui_hash"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$ui_dir" && -d "$ROOT/pkg/ui" ]]; then
+    ui_dir="$ROOT/pkg/ui"
+  fi
+  if [[ -z "$ui_dir" ]]; then
+    echo "vendor ui: skipped (locked ui package not fetched)"
     return 0
   fi
   local bad=0 f
@@ -489,11 +512,15 @@ check_vendor_ui() {
     win/dwrite_c.h
   )
   for f in "${files[@]}"; do
-    if ! cmp -s "$ROOT/pkg/ui/$f" "$ROOT/src/vendor/ui/$f"; then
-      echo "vendor ui: src/vendor/ui/$f differs from pkg/ui/$f (or is missing)" >&2
+    if ! cmp -s "$ui_dir/$f" "$ROOT/src/vendor/ui/$f"; then
+      echo "vendor ui: src/vendor/ui/$f differs from locked ui ($ui_dir/$f) or is missing" >&2
       bad=1
     fi
   done
   [[ $bad -eq 0 ]] || return 1
-  echo "vendor ui: ${#files[@]} headers match pkg/ui byte-for-byte"
+  if [[ -n "$ui_hash" && "$ui_dir" == *"/$ui_hash" ]]; then
+    echo "vendor ui: ${#files[@]} headers match locked ui (${ui_hash:0:12}) byte-for-byte"
+  else
+    echo "vendor ui: ${#files[@]} headers match pkg/ui byte-for-byte"
+  fi
 }

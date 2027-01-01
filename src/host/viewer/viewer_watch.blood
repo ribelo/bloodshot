@@ -187,7 +187,7 @@ priv fn vw_collect_film(mut spec: WatchSpec, target: str, root: str) needs { std
         let stem = if base == "main.blood" { vj_basename(parent) }
             else if base.len > 6 { base[0..(base.len - 6)].clone() } else { "" }
         if stem.len > 0 && stem != "." {
-            vw_push_tree_blood(mut spec.targets, vc_join(root, "src/studies/$stem"), mut dirs_left)
+            vw_push_tree_blood(mut spec.targets, vc_join(root, "examples/studies/$stem"), mut dirs_left)
         }
         return
     }
@@ -215,7 +215,7 @@ priv fn vw_collect_film(mut spec: WatchSpec, target: str, root: str) needs { std
             found = true
         }
     }
-    vw_push_tree_blood(mut spec.targets, vc_join(root, "src/studies/$target"), mut dirs_left)
+    vw_push_tree_blood(mut spec.targets, vc_join(root, "examples/studies/$target"), mut dirs_left)
     if !found && spec.targets.len() == 0 && is_film_ident(target) {
         vw_push_target(mut spec.targets, vc_bin_path(root, target), true)
         spec.binary_only = true

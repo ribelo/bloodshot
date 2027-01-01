@@ -570,6 +570,16 @@ test "bloodshot.preview: isolated layer outer transform applies to tri bounds an
     let layers = [inst]
     let sf = layer_scale_factor(layers, .Some(0))
     assert (sf - 3.0).abs() < 0.01
+    assert layer_is_visible(layers, .Some(0))
+    let hidden_outer = bloodshot.gpu.LayerInst {
+        isolation: 1u32, xform: inner, outer: outer.faded(0.0), ..bloodshot.gpu.LayerInst.zero()
+    }
+    let singular_outer = bloodshot.gpu.LayerInst {
+        isolation: 1u32, xform: inner, outer: outer.with_affine(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ..bloodshot.gpu.LayerInst.zero()
+    }
+    assert !layer_is_visible([hidden_outer], .Some(0))
+    assert !layer_is_visible([singular_outer], .Some(0))
     let tri_r = map_tri_bounds_for_layer([50.0, 50.0], [60.0, 50.0], [60.0, 70.0], layers, .Some(0))
     assert (tri_r.x - 50.0).abs() < 0.05 && (tri_r.y - 50.0).abs() < 0.05
     assert (tri_r.w - 30.0).abs() < 0.05 && (tri_r.h - 60.0).abs() < 0.05

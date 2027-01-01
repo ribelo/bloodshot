@@ -54,6 +54,33 @@ case "$cmd" in
       esac
     done
     set -- ${_setup_args[@]+"${_setup_args[@]}"}
+    if [[ $WINDOWS == 1 ]]; then
+      _ps=""
+      if command -v pwsh.exe >/dev/null 2>&1; then
+        _ps="pwsh.exe"
+      elif command -v powershell.exe >/dev/null 2>&1; then
+        _ps="powershell.exe"
+      else
+        _win_dir="${WINDIR:-${windir:-C:\\Windows}}"
+        _ps="$(cygpath -u "$_win_dir")/System32/WindowsPowerShell/v1.0/powershell.exe"
+      fi
+      _ps_args=(-NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$ROOT/scripts/windows-setup.ps1")")
+      if [[ -n "${_BS_CALLER_BLOOD_BIN:-}" ]]; then
+        _ps_args+=(-BloodSource "$(cygpath -w "$_BS_CALLER_BLOOD_BIN" 2>/dev/null || printf '%s' "$_BS_CALLER_BLOOD_BIN")")
+      fi
+      if [[ -n "${_BS_CALLER_BLOOD_STD_STORE:-}" ]]; then
+        _ps_args+=(-StdStore "$(cygpath -w "$_BS_CALLER_BLOOD_STD_STORE" 2>/dev/null || printf '%s' "$_BS_CALLER_BLOOD_STD_STORE")")
+      elif [[ -n "${_BS_CALLER_BLOOD_BIN:-}" ]]; then
+        unset BLOOD_STD_STORE
+        _ps_args+=(-StdStore '')
+      fi
+      for _arg in "$@"; do
+        case "$_arg" in
+          --no-pkg|--no-fetch) _ps_args+=(-NoPkg) ;;
+        esac
+      done
+      exec "$_ps" "${_ps_args[@]}"
+    fi
     if [[ $OSTYPE == linux* ]]; then
       for _arg in "$@"; do
         case "$_arg" in
@@ -131,11 +158,9 @@ case "$cmd" in
     run_track "$@"
     ;;
   load)
-    require_pkg
     (cd "$ROOT" && lock_compiler && "$BLOOD" load .)
     ;;
   edit)
-    require_pkg
     (cd "$ROOT" && lock_compiler && "$BLOOD" edit "$@")
     ;;
   lint)
@@ -179,7 +204,6 @@ case "$cmd" in
     check_sizes_and_hygiene
     ;;
   check)
-    require_pkg
     # The one gate: the examples layout, load and type-check, the strict batch DAG (tests
     # included), lint with no finding but intentional library API, the engine and Obj-C
     # file-size budgets, then every test.
@@ -325,7 +349,6 @@ case "$cmd" in
     run_beats "$@"
     ;;
   golden)
-    if [[ "${1:-}" != --help && "${1:-}" != -h ]]; then require_pkg; fi
     run_golden "$@"
     ;;
   render)
@@ -402,7 +425,6 @@ Studio
   ./scripts/bloodshot review a.json --frames 25,90,125 --crop 640,320,400,300 --out detail.png  Full-size details
   ./scripts/bloodshot review a.json --compare b.json --changes --out changes.png --json  Sample edited ranges
   ./scripts/bloodshot movie <trim|join> [args...]  Trim or join MP4/MOV movies without re-encoding
-  ./scripts/bloodshot sync                        Sync the 19 upstream packages under pkg/ and .blood/std-store
 
 USAGE
     echo "Films"

@@ -195,18 +195,8 @@ lock_compiler() {
   fi
 }
 
-# Fail early with an actionable hint when a fresh clone or worktree has not
-# populated the gitignored upstream workspace packages under pkg/.
-require_pkg() {
-  if [[ -f "$ROOT/workspace.blood" ]] && grep -q 'pkg/abi' "$ROOT/workspace.blood" && [[ ! -d "$ROOT/pkg/abi" ]]; then
-    echo "bloodshot: missing workspace packages (pkg/abi); run ./scripts/bloodshot setup first" >&2
-    exit 1
-  fi
-}
-
 ensure_loaded() {
-  require_pkg
-  # Blood 0.0.23+ keeps the default workspace store in <cache>/v1/ws/<key>/f52/
+  # Blood 0.0.30 keeps the default workspace store in <cache>/v1/ws/<key>/f52/
   # and syncs it incrementally inside lint, test, map, check, and build.
   # (Do not run `load --stage-only` here: it refuses to replace an existing head
   # with unchecked edits.)
@@ -394,7 +384,7 @@ _bs_linux_ui_headers_hint() {
 }
 
 require_linux_ui_headers() {
-  [[ $OSTYPE == linux* && -f "$ROOT/pkg/ui/linux/ui_linux.h" ]] || return 0
+  [[ $OSTYPE == linux* && ( -f "$ROOT/src/vendor/ui/linux/ui_linux.h" || -f "$ROOT/pkg/ui/linux/ui_linux.h" ) ]] || return 0
   local cc_bin="${BLOOD_CC:-${CC:-clang}}" cc_cmd=() missing=() pkgs=() spec hdr pkg
   if ! _bs_resolve_cc_cmd "$cc_bin"; then
     printf 'bloodshot: C compiler not found (%s); install clang or set BLOOD_CC\n' "$cc_bin" >&2
@@ -418,7 +408,7 @@ require_linux_ui_headers() {
 # pkg/ui/linux stub (for example from a stale compiler cache or mismatched BLOOD_CC).
 # Fails closed if the binary cannot be read or scanned.
 reject_linux_ui_stub_bin() {
-  [[ $OSTYPE == linux* && -f "$ROOT/pkg/ui/linux/ui_linux.h" ]] || return 0
+  [[ $OSTYPE == linux* && ( -f "$ROOT/src/vendor/ui/linux/ui_linux.h" || -f "$ROOT/pkg/ui/linux/ui_linux.h" ) ]] || return 0
   local bin="$1" name="$2" rebuild_cmd="${3:-./scripts/bloodshot build $2}" rc=0
   if [[ ! -f "$bin" || ! -r "$bin" ]]; then
     printf 'bloodshot: cannot inspect built binary %s for the pkg/ui/linux stub\n' "$bin" >&2

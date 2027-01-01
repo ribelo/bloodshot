@@ -389,7 +389,8 @@ priv fn include_tag_bounds(mut accs: Vec<TagBoundsAcc>, ti: u64, full_r: ui.Rect
 priv fn layer_is_visible(layers: [bloodshot.gpu.LayerInst], layer_idx: Option<u64>) -> bool {
     let .Some(k) = layer_idx else { return true }
     if k >= layers.len { return true }
-    layers[k].visible()
+    let l = layers[k]
+    l.visible() && (l.isolation == 0u32 || l.outer.visible())
 }
 
 priv fn layer_transform_scale(x: bloodshot.gpu.LayerTransform) -> f32 {

@@ -31,22 +31,11 @@ if (-not (Test-Path -LiteralPath $WorkspaceFile)) {
     throw "windows-setup: $Root is not the bloodshot checkout (workspace.blood missing)"
 }
 
-# Pinned upstream artifacts. Keep Blood source SHA-256 in sync with
-# EXPECTED_SRC_SHA256 in scripts/install-toolchain.sh and bloodPkg.source.sha256 in thorn.js.
+# Pinned upstream artifacts. Keep Blood version in sync with scripts/ci-install-blood.sh.
 $BloodVersion   = '0.0.30'
-$BloodShaFile   = Join-Path $Root 'scripts\BLOOD_SHA'
-if (-not (Test-Path -LiteralPath $BloodShaFile)) {
-    throw "windows-setup: missing $BloodShaFile"
-}
-$BloodSha = ([System.IO.File]::ReadAllText($BloodShaFile, $Utf8NoBom)).Trim()
-if ($BloodSha -notmatch '^[0-9a-f]{40}$') {
-    throw "windows-setup: invalid commit SHA in scripts/BLOOD_SHA: '$BloodSha'"
-}
-$BloodSha9      = $BloodSha.Substring(0, 9)
 $BloodRepo      = if ([string]::IsNullOrWhiteSpace($env:BLOODSHOT_TOOLCHAIN_REPO)) { 'anomalyco/blood' } else { $env:BLOODSHOT_TOOLCHAIN_REPO.Trim() }
 $BloodZipName   = "blood-$BloodVersion-windows-x86_64.zip"
 $BloodZipSha256 = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
-$BloodSrcSha256 = '39f95ef60700209a4df1aeeafbdec9ff245df5aa92a552646ff920bee9222ed2'
 
 $PinnedWgpuVersion = 'v29.0.1.1'
 $PinnedWgpuSha256  = '7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132'
@@ -86,7 +75,7 @@ $Src   = Join-Path $Win 'src'
 $Dl    = Join-Path $Win 'downloads'
 $Share = Join-Path $Win 'share'
 $Store = Join-Path $Win 'std-store'
-$TcDir = Join-Path $Root ".toolchain\blood-$BloodVersion-$BloodSha9"
+$TcDir = Join-Path $Root ".toolchain\blood-$BloodVersion"
 
 foreach ($d in @($Win, $Bin, $Inc, $Lib, $Src, $Dl, $Share)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
@@ -320,121 +309,6 @@ function Test-ReparsePoint([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return $false }
     $item = Get-Item -LiteralPath $path -Force
     return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-}
-
-function Read-WorkspacePackages {
-    $text = [System.IO.File]::ReadAllText($WorkspaceFile, $Utf8NoBom)
-    $members = New-Object System.Collections.Generic.List[string]
-    $topDirs = New-Object System.Collections.Generic.List[string]
-    foreach ($m in [regex]::Matches($text, '"pkg/([a-z0-9_/]+)"')) {
-        $rel = $m.Groups[1].Value
-        if (-not $members.Contains($rel)) { $members.Add($rel) }
-        $top = ($rel -split '/')[0]
-        if (-not $topDirs.Contains($top)) { $topDirs.Add($top) }
-    }
-    if ($members.Count -eq 0 -or $topDirs.Count -eq 0) {
-        throw "windows-setup: no pkg/* members found in $WorkspaceFile"
-    }
-    return @{
-        Members = $members.ToArray()
-        TopDirs = $topDirs.ToArray()
-    }
-}
-
-$WsPkg = Read-WorkspacePackages
-$PkgMembers = $WsPkg.Members
-$PkgTopDirs = $WsPkg.TopDirs
-$PkgRequiredHeaders = @(
-    'ui_host_table.h',
-    'mac\shaders_msl.h',
-    'mac\ui_abi.h',
-    'mac\ui_types.h',
-    'linux\ui_linux.h',
-    'win\dwrite_c.h',
-    'win\ui_win.h'
-)
-$PkgUnusedDirs = @(
-    'abi\export_tests',
-    'image\cabi',
-    'math\tex',
-    'ui\android',
-    'ui\app',
-    'ui\desktop',
-    'ui\examples',
-    'ui\inbox',
-    'ui\ios',
-    'ui\terminal',
-    'ui\web'
-)
-
-function Test-ValidPkgDir([string]$pkgDir) {
-    if (-not (Test-Path -LiteralPath $pkgDir -PathType Container)) { return $false }
-    if (Test-ReparsePoint $pkgDir) { return $false }
-    foreach ($d in $PkgTopDirs) {
-        $dp = Join-Path $pkgDir $d
-        if (-not (Test-Path -LiteralPath $dp -PathType Container)) { return $false }
-        if (Test-ReparsePoint $dp) { return $false }
-    }
-    foreach ($m in $PkgMembers) {
-        $mp = Join-Path $pkgDir ($m.Replace('/', '\'))
-        if (-not (Test-Path -LiteralPath $mp -PathType Container)) { return $false }
-        if (Test-ReparsePoint $mp) { return $false }
-        $mf = Join-Path $mp 'package.blood'
-        if (-not (Test-Path -LiteralPath $mf -PathType Leaf)) { return $false }
-        if ((Get-Item -LiteralPath $mf -Force).Length -le 0) { return $false }
-    }
-    $uiDir = Join-Path $pkgDir 'ui'
-    foreach ($h in $PkgRequiredHeaders) {
-        $hp = Join-Path $uiDir $h
-        if (-not (Test-Path -LiteralPath $hp -PathType Leaf)) { return $false }
-        if ((Get-Item -LiteralPath $hp -Force).Length -le 0) { return $false }
-    }
-    return $true
-}
-
-function Stage-PkgSnapshot([string]$srcPkg, [string]$dstPkg) {
-    if (Test-Path -LiteralPath $dstPkg) { Remove-Item -LiteralPath $dstPkg -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $dstPkg | Out-Null
-    foreach ($d in $PkgTopDirs) {
-        $sd = Join-Path $srcPkg $d
-        if (-not (Test-Path -LiteralPath $sd -PathType Container)) {
-            throw "windows-setup: package source is missing $d ($sd)"
-        }
-        Copy-Dir $sd (Join-Path $dstPkg $d) @('/XD', 'tests', '/XF', '*_tests.blood')
-    }
-    foreach ($u in $PkgUnusedDirs) {
-        $up = Join-Path $dstPkg $u
-        if (Test-Path -LiteralPath $up) { Remove-Item -LiteralPath $up -Recurse -Force }
-    }
-    # Match scripts/install-toolchain.sh: strip upstream test batches and test_deps.
-    foreach ($m in $PkgMembers) {
-        $mf = Join-Path (Join-Path $dstPkg ($m.Replace('/', '\'))) 'package.blood'
-        if (-not (Test-Path -LiteralPath $mf -PathType Leaf)) {
-            throw "windows-setup: staged package missing manifest $mf"
-        }
-        $item = Get-Item -LiteralPath $mf -Force
-        if ($item.IsReadOnly) { $item.IsReadOnly = $false }
-        $raw = [System.IO.File]::ReadAllText($mf, $Utf8NoBom)
-        $hadNl = $raw.EndsWith("`n")
-        $lines = @($raw -split "`r?`n")
-        if ($hadNl -and $lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
-            if ($lines.Count -eq 1) { $lines = @() } else { $lines = $lines[0..($lines.Count - 2)] }
-        }
-        $outLines = New-Object System.Collections.Generic.List[string]
-        foreach ($line in $lines) {
-            $trimmed = $line.TrimStart()
-            if ($trimmed.StartsWith('Batch { name: "tests"')) { continue }
-            if ($trimmed.StartsWith('test_deps:')) { continue }
-            $clean = [regex]::Replace($line, '"[^"]*_tests\.blood",?[ \t]*', '')
-            $clean = [regex]::Replace($clean, ',[ \t]*\]', ']')
-            $clean = [regex]::Replace($clean, ',[ \t]*exclude:[ \t]*\[[ \t]*\]', '')
-            $outLines.Add($clean)
-        }
-        [System.IO.File]::WriteAllText($mf, (($outLines -join "`n") + "`n"), $Utf8NoBom)
-    }
-    if (-not (Test-ValidPkgDir $dstPkg)) {
-        throw "windows-setup: staged pkg/ snapshot failed validation ($($PkgTopDirs.Count) dirs, $($PkgMembers.Count) members)"
-    }
 }
 
 # Normalize any MSYS POSIX paths passed in from Git Bash.
@@ -983,65 +857,27 @@ if ($stdSrc) {
 }
 if (-not (Test-Path -LiteralPath $dstSysroot)) { throw "windows-setup: invalid std-store: $Store" }
 
-# --------------------------------------------------------- workspace packages
+# --------------------------------------------------------- locked packages
 if ($NoPkg) {
-    Step 'Skipping workspace packages (-NoPkg)'
+    Step 'Skipping blood pkg fetch (-NoPkg)'
 } else {
-    Step "Checking workspace packages ($($PkgTopDirs.Count) dirs, $($PkgMembers.Count) members)"
-    $pkgRoot = Join-Path $Root 'pkg'
-    if (Test-ReparsePoint $pkgRoot) {
-        throw 'windows-setup: existing pkg/ is a symlink or junction; move it aside and rerun (pkg/ must be a real copy)'
+    Step 'Fetching locked Blood packages (package.lock)'
+    Push-Location $Root
+    $prevStdStore = $env:BLOOD_STD_STORE
+    $prevAuto = $env:BLOOD_TOOLCHAIN_AUTO
+    try {
+        $env:BLOOD_STD_STORE = $Store
+        $env:BLOOD_TOOLCHAIN_AUTO = '1'
+        & (Join-Path $Bin 'blood.exe') pkg fetch
+        if ($LASTEXITCODE -ne 0) {
+            throw "windows-setup: blood pkg fetch failed (exit $LASTEXITCODE)"
+        }
+    } finally {
+        $env:BLOOD_STD_STORE = $prevStdStore
+        $env:BLOOD_TOOLCHAIN_AUTO = $prevAuto
+        Pop-Location
     }
-    $pkgExists = Test-Path -LiteralPath $pkgRoot
-    if ($pkgExists -and -not $Force) {
-        if (-not (Test-ValidPkgDir $pkgRoot)) {
-            throw 'windows-setup: existing pkg/ is incomplete or contains a symlink/junction. Move it aside, rerun with -Force, or pass -NoPkg.'
-        }
-        Ok "pkg/ valid ($($PkgTopDirs.Count) dirs, $($PkgMembers.Count) package.blood members, no junctions)"
-    } else {
-        $pkgSrc = $null
-        if (-not [string]::IsNullOrWhiteSpace($Packages)) {
-            if (Test-Path -LiteralPath (Join-Path $Packages 'abi') -PathType Container) {
-                $pkgSrc = $Packages
-            } elseif (Test-Path -LiteralPath (Join-Path $Packages 'pkg\abi') -PathType Container) {
-                $pkgSrc = Join-Path $Packages 'pkg'
-            } else {
-                throw "windows-setup: -Packages does not contain pkg/ directories: $Packages"
-            }
-        } elseif (Test-ValidPkgDir (Join-Path $TcDir 'pkg')) {
-            $pkgSrc = Join-Path $TcDir 'pkg'
-        } else {
-            $srcTarName = "blood-$BloodSha.tar.gz"
-            $srcTar = Join-Path $Dl $srcTarName
-            $srcUrl = "https://github.com/$BloodRepo/archive/$BloodSha.tar.gz"
-            Get-VerifiedArchive $srcUrl $srcTar $BloodSrcSha256 $srcTarName '' '' 'update $BloodSrcSha256 in scripts/windows-setup.ps1 alongside scripts/BLOOD_SHA'
-            $srcX = Join-Path $Dl "blood-src-$BloodSha9"
-            $prefix = "blood-$BloodSha"
-            $extractMembers = @()
-            foreach ($d in $PkgTopDirs) { $extractMembers += "$prefix/pkg/$d" }
-            if ($Force -or -not (Test-Path -LiteralPath (Join-Path $srcX "$prefix\pkg\abi\package.blood"))) {
-                Expand-WithTar $srcTar $srcX $extractMembers
-            }
-            $pkgSrc = Join-Path $srcX "$prefix\pkg"
-        }
-
-        $pkgStage = Join-Path $Win ".pkg-stage.$PID"
-        try {
-            Stage-PkgSnapshot $pkgSrc $pkgStage
-            if (Test-Path -LiteralPath $pkgRoot) {
-                if (Test-ReparsePoint $pkgRoot) {
-                    throw 'windows-setup: refusing to delete pkg/ junction'
-                }
-                Remove-Item -LiteralPath $pkgRoot -Recurse -Force
-            }
-            Move-Item -LiteralPath $pkgStage -Destination $pkgRoot -Force
-        } finally {
-            if (Test-Path -LiteralPath $pkgStage) {
-                Remove-Item -LiteralPath $pkgStage -Recurse -Force -ErrorAction SilentlyContinue
-            }
-        }
-        Ok "pkg/ staged ($($PkgTopDirs.Count) dirs, $($PkgMembers.Count) package.blood members, real copy)"
-    }
+    Ok 'locked packages fetched (package.lock)'
 }
 
 # --------------------------------------------------------------- optional glslc

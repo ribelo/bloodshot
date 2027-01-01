@@ -55,15 +55,49 @@ test "tools.layouts: the headers' own assertions hold" {
     }
 }
 
+priv fn locked_pkg_hash(pkg_name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lock = std.sys.Fs.read_text("package.lock")?
+    let needle = "name: \"$pkg_name\""
+    let in_pkg = false
+    for raw in lock.lines() {
+        let line = raw.trim()
+        if line == needle { in_pkg = true; continue }
+        if !in_pkg { continue }
+        if line == "}" { in_pkg = false; continue }
+        let prefix = "hash: \"blake3:"
+        if line.starts_with(prefix) && line.ends_with("\"") && line.len() > prefix.len() + 1 {
+            return .Some(line[prefix.len()..(line.len() - 1)].clone())
+        }
+    }
+    .None
+}
+
+priv fn read_locked_pkg(pkg_name: str, rel: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let local = "pkg/$pkg_name/$rel"
+    if std.sys.Fs.exists(local)? { return read(local)? }
+    if locked_pkg_hash(pkg_name)? is .Some(h) {
+        let roots: Vec<str> = []
+        if std.sys.Env.var("BLOOD_PKG_CACHE") is .Some(v) && !v.is_empty() { roots.push(v) }
+        if std.sys.Env.var("BLOOD_CACHE_DIR") is .Some(v) && !v.is_empty() { roots.push("$v/pkgs") }
+        if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) && !v.is_empty() { roots.push("$v/blood/v1/pkgs") }
+        if std.sys.Env.var("HOME") is .Some(v) && !v.is_empty() { roots.push("$v/.cache/blood/v1/pkgs") }
+        for root in roots {
+            let p = "$root/$h/$rel"
+            if std.sys.Fs.exists(p)? { return read(p)? }
+        }
+    }
+    read(local)?
+}
+
 test "tools.layouts: sRGB" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let c = transfer()?
         let knee = c.get("BS_SRGB_EXACT_LIN_KNEE")?
         let (slope, scale, offset, gamma) = (c.get("BS_SRGB_SLOPE")?, c.get("BS_SRGB_SCALE")?, c.get("BS_SRGB_OFFSET")?,
             c.get("BS_SRGB_GAMMA")?)
         assert near(slope * knee, scale * std.f64.pow(knee, 1.0 / gamma) - offset, 1e-15)
 
-        let pkg_color = read("pkg/color/color.blood")?
+        let pkg_color = read_locked_pkg("color", "color.blood")?
         assert constants(pkg_color, "const NAME : f64 =", "SRGB_").get("SRGB_KNEE")? == knee
         assert numbers(body(pkg_color, "fn Transfer.encode("),
             "if x <= SRGB_KNEE { NUM * x } else { NUM * std.f64.pow(x, 1.0 / NUM) - NUM }") == [slope, scale, gamma, offset]

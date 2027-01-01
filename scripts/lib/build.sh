@@ -74,6 +74,7 @@ inputs_changed() {
 
 bloodshot_inputs=(
   "$ROOT/workspace.blood" "$ROOT/package.blood" "$ROOT/package.lock" "$ROOT/src"
+  "$ROOT/cli" "$ROOT/examples"
   "$ROOT/scripts/lib/env.sh" "$ROOT/scripts/lib/build.sh" "$ROOT/scripts/lib/wgpu.sh"
 )
 # Films under examples/ never import sibling films, and standalone tools in
@@ -82,11 +83,19 @@ bloodshot_inputs=(
 # invalidate all targets once (golden keeps watching all of bloodshot_inputs).
 example_inputs() {
   if [[ -n "${EXAMPLE_DIR:-}" ]]; then
-    EXAMPLE_INPUTS=("${bloodshot_inputs[@]}" "$ROOT/examples/package.blood" "$EXAMPLE_DIR")
+    EXAMPLE_INPUTS=(
+      "$ROOT/workspace.blood" "$ROOT/package.blood" "$ROOT/package.lock" "$ROOT/src"
+      "$ROOT/scripts/lib/env.sh" "$ROOT/scripts/lib/build.sh" "$ROOT/scripts/lib/wgpu.sh"
+      "$ROOT/examples/package.blood" "$EXAMPLE_DIR"
+    )
   elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/examples/"* ]]; then
-    EXAMPLE_INPUTS=("${bloodshot_inputs[@]}" "$ROOT/examples/package.blood" "$EXAMPLE_FILE")
-  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/cli/"* ]]; then
-    EXAMPLE_INPUTS=("${bloodshot_inputs[@]}" "$ROOT/cli")
+    EXAMPLE_INPUTS=(
+      "$ROOT/workspace.blood" "$ROOT/package.blood" "$ROOT/package.lock" "$ROOT/src"
+      "$ROOT/scripts/lib/env.sh" "$ROOT/scripts/lib/build.sh" "$ROOT/scripts/lib/wgpu.sh"
+      "$ROOT/examples/package.blood" "$EXAMPLE_FILE"
+    )
+  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/cli/"* && "${EXAMPLE_FILE:-}" != "$ROOT/cli/bloodshot.blood" ]]; then
+    EXAMPLE_INPUTS=(--prune "$ROOT/examples" "${bloodshot_inputs[@]}")
   else
     EXAMPLE_INPUTS=("${bloodshot_inputs[@]}")
   fi
@@ -207,7 +216,6 @@ win_delayload_env() {
   fi
 }
 compile_example() (
-  if [[ "$cmd" != frames ]]; then require_pkg; fi
   cd "$ROOT"
   lock_compiler
   example_inputs
@@ -240,7 +248,6 @@ compile_example() (
 
 build_if_needed() {
   resolve_example "$1"
-  require_pkg
   if [[ -n "${2:-}" ]]; then
     EXAMPLE_BIN="$2/${EXAMPLE_NAME}${BIN_SUFFIX}"
   fi
@@ -269,7 +276,6 @@ build_tool() {
   if is_blood_binary "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
     return 0
   fi
-  require_pkg
   (
     cd "$ROOT"
     lock_compiler

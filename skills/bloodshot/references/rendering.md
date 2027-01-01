@@ -95,7 +95,7 @@ At `2`, each axis doubles for the trace, raw history and denoiser. Each of the f
 
 Metal averages each 2×2 block in linear HDR before optics, grading and overlays. Crop coordinates, type, negatives and final images keep the output size. `BLOODSHOT_AOV_DIR` writes **trace-size** diagnostics, including IDs and depth. The trace grid must fit within 16,384 pixels per axis. Allow four times the pixels for guides, filtering and temporal history. Groom radii stay in local scene units. The usual merge eligibility rules below still apply, including per-pixel rejection for moving `Groom3D`.
 
-To compare sample budgets, copy [the fur study](../examples/fur_detail.blood) into `src/examples/studies/` (create the directory if needed) and run `./scripts/bloodshot verify fur_detail`. Render `--stills target/coat --at f0,f1,f2,f3 --json` with OIDN enabled at each setting, changing the output directory each time. Only the sample key varies. For an independent reference, leave OIDN off and use `BLOODSHOT_SPP=1024 ./target/fur_detail --still target/reference.png --at f19`. Compare with `image diff` and `qa --frames target/coat --fps 60 --flicker --json`.
+To compare sample budgets, copy [the fur study](../examples/fur_detail.blood) into `examples/studies/` (create the directory if needed) and run `./scripts/bloodshot verify fur_detail`. Render `--stills target/coat --at f0,f1,f2,f3 --json` with OIDN enabled at each setting, changing the output directory each time. Only the sample key varies. For an independent reference, leave OIDN off and use `BLOODSHOT_SPP=1024 ./target/fur_detail --still target/reference.png --at f19`. Compare with `image diff` and `qa --frames target/coat --fps 60 --flicker --json`.
 
 ### Merge raw frames before OIDN
 

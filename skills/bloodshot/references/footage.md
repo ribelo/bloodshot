@@ -15,7 +15,7 @@ Keep the original sound, frame timestamps, orientation, pixel aspect and color t
 ## Use the Blood project CLI
 
 ```sh
-./scripts/bloodshot build src/cli/project.blood
+./scripts/bloodshot build cli/project.blood
 ./target/project schema --index
 ./target/project schema --section pin --pretty
 ```

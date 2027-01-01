@@ -1,4 +1,4 @@
-/// Fixed 320×240 fur benchmark. Copy to src/examples/studies/ to run.
+/// Fixed 320×240 fur benchmark. Copy to examples/studies/ to run.
 /// Each frame holds the pose and advances the sample scramble. The 12,288 hairs
 /// start at a nominal diameter of 0.0053 scene units, about half a pixel at centre.
 namespace bloodshot.fur_detail

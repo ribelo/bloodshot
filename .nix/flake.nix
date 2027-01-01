@@ -241,7 +241,7 @@
           export NIX_CFLAGS_COMPILE="''${NIX_CFLAGS_COMPILE:-} ${extraIncludeFlags}"
           export NIX_LDFLAGS="''${NIX_LDFLAGS:-} ${extraLibFlags} ${rpathFlags}"
 
-          # Blood 0.0.23+ requires BLOOD_CACHE_DIR outside the checkout with 0700 permissions.
+          # Blood 0.0.30 requires BLOOD_CACHE_DIR outside the checkout with 0700 permissions.
           if [[ -z "''${BLOOD_CACHE_DIR:-}" ]]; then
             _bs_cache_base="''${MR_ROBOT_SCRATCH:-''${XDG_CACHE_HOME:-$HOME/.cache}}"
             export BLOOD_CACHE_DIR="''${_bs_cache_base}/bloodshot-blood-0.0.30-cache"

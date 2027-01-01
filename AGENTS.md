@@ -6,8 +6,8 @@ simulation, non-linear timelines, linear EXR plates, AgX film grading, and BS.17
 Every film is a pure function `t_ns -> Frame`: one executable checks itself on the CPU,
 scrubs live, and renders frame-exact 60 fps picture and sound.
 
-Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/mac/`, `src/linux/`,
-`src/win/`), the films (`src/examples/`), and the repo's own commands and checks (`tools/`, `std` only; nested folders with their own `workspace.blood` stay standalone).
+Layout: the library engine (`src/`), native platform hosts (`src/mac/`, `src/linux/`,
+`src/win/`), CLI executables (`cli/`), the films (`examples/`), and the repo's own commands and checks (`tools/`, `std` only; nested folders with their own `workspace.blood` stay standalone).
 
 - **Workflow:** Load the `bloodshot` skill or read [skills/bloodshot/SKILL.md](skills/bloodshot/SKILL.md).
 - **Map:** [ARCHITECTURE.md](ARCHITECTURE.md) — read before moving code across folders or touching
@@ -24,7 +24,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
 
 `./scripts/bloodshot check` must exit 0 before calling work done:
 
-- **DAG.** Live 5-batch DAG: `core < scene < verify < host < leaf`, tests included. Reusable engine code
+- **DAG.** Live 4-batch engine DAG (`core < scene < verify < host`, with a leading `.Test` batch for `*_tests.blood` and `src/host/tests/*.blood`), tests included. Reusable engine code
   lives in `core`/`scene`/`verify`/`host` (simulation solvers in `src/sim/`, host and GPU tests in `src/host/tests/`).
   Code needed by a lower batch moves down; never import up.
 - **Engine and tools files stay small.** Under 750 lines outside tests, under 800 total. Split by capability
@@ -32,7 +32,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
 - **Native C/Obj-C, shader, and shell files stay small.** Each `.c`, `.m`, and `.h` file in `src/mac/`,
   `src/linux/`, `src/win/`, `src/gpu/`, top-level `src/*.h`, and non-vendor `tools/` is at most 750 lines, and each non-vendor `src/**/*.inc` and `tools/**/*.inc`
   shader include and `scripts/**/*.sh` shell script is at most 750 lines. Every `src/mac/*.m` and non-vendor `src/{linux,win,gpu}/**/*.c` is listed in `c_sources`
-  in `src/package.blood`; macOS Obj-C compiles under `-std=c23 -fobjc-arc -Wall -Wextra -Werror`
+  in `package.blood`; macOS Obj-C compiles under `-std=c23 -fobjc-arc -Wall -Wextra -Werror`
   and exports only `bloodshot_*` symbols.
 - **Lint is clean.** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` — 0 warnings and 0
   `advice` beyond `unwired_export` (up to `unwired_cap`) and the temporary per-rule `advice_caps` ratchet (any other `advice` stays 0), both tracked in `scripts/lib/checks.sh`. Every `catch`
@@ -46,15 +46,13 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   shebangs, zero inline Python (`-c` / heredoc), and zero runtime `python3` subprocesses; PRs
   adding Python are rejected in review and by `tools/python_files.blood` (across `src/`, `tools/`,
   `scripts/`, and `.github/workflows/`).
-- **Films keep their place.** Each film in `src/examples/{flagship,bgrep,hex,studies}/` is either a
+- **Films keep their place.** Each film in `examples/{flagship,bgrep,hex,studies}/` is either a
   single file `<short_name>.blood` or a folder `<short_name>/main.blood` with sibling `*.blood`
-  helpers, using `namespace bloodshot.<short_name>` and a unique short name. The `leaf` batch in
-  `src/package.blood` includes `src/examples/**/*.blood` (covering empty groups and multi-file
-  subfolders without manifest edits); a new top-level group joins `EXAMPLE_GROUPS` in `scripts/bloodshot`.
+  helpers, using `namespace bloodshot.<short_name>` and a unique short name. `examples/package.blood`
+  depends on root `bloodshot`; a new top-level group joins `EXAMPLE_GROUPS` in `scripts/bloodshot`.
 - **Pure frames.** No wall clock, unseeded randomness, or cross-frame state in `draw`.
-- **`pkg/` is read-only.** Its 19 packages match `scripts/BLOOD_SHA`. Make library changes
-  upstream. Reserve `./scripts/bloodshot sync` for a matching Blood checkout: it replaces
-  the packages and resets the stores.
+- **Upstream packages are locked.** Blood's 19 stdlib/ecosystem packages are resolved via `package.lock`
+  and fetched by `blood pkg fetch` into `BLOOD_PKG_CACHE` (no vendored `pkg/` tree in checkout). Make library changes upstream.
 
 While iterating, run only what you changed (`./scripts/bloodshot test --only <path>`); run the full
 gate once at the end. Any change to a shader, layer, text, effect, or path tracer also runs
@@ -71,11 +69,11 @@ Bloodshot follows [Blood's normative style guide](https://github.com/anomalyco/b
 - **Modern Blood syntax.** Explicit `pub`/`priv` on every item and field; `let` (never `let mut`); no trailing `;`; `.len()`; leading-dot variants (`.Some(x)`); `key: value` attributes; `..base` updates; brace closures (`{ x => ... }`) and `A -> B` borrowed callbacks vs `fn(A) -> B` code pointers; prefer scoped trailing-brace closures over new manual `begin`/`end` pairs (in `0.1.x`, call live `Stage.layer_begin`/`layer_end` and `Stage.bleed_begin`/`bleed_end`; scoped `s.layer(t) { mut l => ... }` is planned for `0.2`); `@derive(Copy)` strictly `≤ 64` B; `@budget(...)` only on `priv` test helpers, never on `pub fn` (default-enforced by `pub_fn_budget`, `709 → 0`).
 - **No file-scope prefixes.** Never write 2–4 letter `priv fn` prefixes (`proj_`, `perf_`, `wc_`, `vu_`) on new code. In Blood `0.0.30`, `priv fn Type.method` is file-local, so share cross-file internal helpers inside the parent `namespace` as clearly named free `priv fn`s (or `pub fn Type.method` on a `priv` type), or move standalone sub-APIs to their owning child namespace.
 - **Folder breadth & nesting.** The studio folder hierarchy is live under `src/` (currently max **20** non-test `.blood` files per folder; 0 folders > 20). Aim for **~15** non-test `.blood` files per folder; **hard cap 25** enforced on `src/` (warn > 20). Max nesting depth **3** under `src/` (e.g. `src/sim/fluid/`). Never add `util/`, `misc/`, `helpers/`, `common/`, or `foo/foo.blood`. Every test file ends in plural `*_tests.blood` (never `*_tests_*.blood`) and exports **zero** `pub` items.
-- **CI enforcement (live and enforced).** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings and 0 `advice` beyond `unwired_export` up to `unwired_cap` and the temporary per-rule `advice_caps` ratchet in `scripts/lib/checks.sh`; any other `advice` stays 0), `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`), `.None` variants, zero `pub` test exports, trailing semicolons, plural `*_tests.blood` naming, zero `@budget(...)` on `pub fn` (`pub_fn_budget`), no `DEFAULT_*` constants (`default_const`), and (in `src/`) no `foo/foo.blood` and the `≤ 25` folder-breadth cap (with `--strict` adding `deep_nesting` — down to `2` from `147`, `file_prefix` incl. `*3D`, and exact `V3`), `./scripts/bloodshot dag` enforces the 5-batch DAG, and the pure-Blood gate above rejects foreign scripts. See [docs/GLOSSARY.md](docs/GLOSSARY.md#7-ci-lint-gate-specification).
+- **CI enforcement (live and enforced).** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings and 0 `advice` beyond `unwired_export` up to `unwired_cap` and the temporary per-rule `advice_caps` ratchet in `scripts/lib/checks.sh`; any other `advice` stays 0), `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`), `.None` variants, zero `pub` test exports, trailing semicolons, plural `*_tests.blood` naming, zero `@budget(...)` on `pub fn` (`pub_fn_budget`), no `DEFAULT_*` constants (`default_const`), and (in `src/`) no `foo/foo.blood` and the `≤ 25` folder-breadth cap (with `--strict` adding `deep_nesting` — down to `2` from `147`, `file_prefix` incl. `*3D`, and exact `V3`), `./scripts/bloodshot dag` enforces the 4-batch DAG, and the pure-Blood gate above rejects foreign scripts. See [docs/GLOSSARY.md](docs/GLOSSARY.md#7-ci-lint-gate-specification).
 
 ## Making or changing a film
 
-1. Start from the nearest flagship in `src/examples/flagship/` or [skills/bloodshot/references/first-film.md](skills/bloodshot/references/first-film.md).
+1. Start from the nearest flagship in `examples/flagship/` or [skills/bloodshot/references/first-film.md](skills/bloodshot/references/first-film.md).
    List editable controls with `./scripts/bloodshot params <film>` (or `./target/<film> --params --json`)
    and adjust them without rebuilding via `--set NAME=VALUE`.
 2. Run `./scripts/bloodshot verify <film>` until it prints `CLEAN`. Fix the scene, not the thresholds.
@@ -110,14 +108,12 @@ Summary of the core rules (full guides live in `skills/bloodshot/references/`).
 ## Worktrees, builds and renders
 
 - **Toolchain.** On macOS arm64 and Linux x86-64, run `./scripts/bloodshot setup` in a fresh
-  checkout or worktree. It installs the pinned Blood `0.0.30` compiler, its standard library and the
-  workspace packages at `scripts/BLOOD_SHA`. See [setup](docs/setup.md) for prerequisites, overrides, Windows and recovery.
-- **Linked worktrees.** To reuse a matching installation, copy `pkg/` as real files
-  (`cp -cR <main>/pkg pkg` on macOS or `cp -a <main>/pkg pkg` on Linux), and export
-  `BLOOD_BIN=<main>/.toolchain/blood-0.0.30-$(cut -c1-9 scripts/BLOOD_SHA)/bin/blood` and
-  `BLOOD_STD_STORE=<main>/.toolchain/blood-0.0.30-$(cut -c1-9 scripts/BLOOD_SHA)/bin/std-store` (or
-  `<main>/.blood/std-store` for `sync`-populated checkouts). Blood 0.0.30 stores workspace
-  caches under `<cache>/v1/ws/<key>/f52/` (override with a `0700` `BLOOD_CACHE_DIR` outside the checkout).
+  checkout or worktree. It installs the pinned Blood `0.0.30` compiler and its standard library,
+  then runs `blood pkg fetch` against [package.lock](package.lock). See [setup](docs/setup.md) for prerequisites, overrides, Windows and recovery.
+- **Linked worktrees.** To reuse a matching installation, export
+  `BLOOD_BIN=<main>/.toolchain/blood-0.0.30/bin/blood` and
+  `BLOOD_STD_STORE=<main>/.toolchain/blood-0.0.30/bin/std-store` (and share `BLOOD_PKG_CACHE`).
+  Blood 0.0.30 stores workspace caches under `<cache>/v1/ws/<key>/f52/` (override with a `0700` `BLOOD_CACHE_DIR` outside the checkout).
 - **Builds & remote renders.** `verify`, `strip`, `beats`, and `render` rebuild incrementally and
   notice timestamp-preserving edits. `target/<film>` is a standalone macOS executable; copy it
   with its referenced assets (preserving repo-relative paths) to run on another compatible Mac.
