@@ -61,6 +61,21 @@ test "consumer exercises bloodshot and film scene APIs" {
     let scene = celadon_scene()?
     assert scene.title == "Celadon"
     assert scene.spec.fps == fps && scene.duration_ns > 0
+
+    let words: Vec<bloodshot.CaptionWord> = [
+        bloodshot.CaptionWord { text: "Celadon", start_ns: bloodshot.ms(0), end_ns: bloodshot.ms(400) },
+        bloodshot.CaptionWord { text: "cup", start_ns: bloodshot.ms(400), end_ns: bloodshot.ms(800) },
+    ]
+    let opts = bloodshot.CaptionChunkOptions {}
+    let chunks = bloodshot.group_caption_chunks(words.view_of(), opts)
+    assert chunks.len() == 1
+    let .Some(act) = bloodshot.caption_at(chunks.view_of(), bloodshot.ms(500), opts) else {
+        assert false
+        return
+    }
+    assert act.active_word_index == .Some(1)
+    let cues = bloodshot.caption_chunks_to_cues(chunks.view_of(), opts)
+    assert bloodshot.format_srt(cues.view_of()).contains("Celadon cup")
 }
 EOF
 
@@ -78,14 +93,17 @@ fi
 (
   cd "$WORK"
   export BLOOD_CACHE_DIR="$CACHE"
+  export BLOOD_PKG_ALLOW_LOCAL=1
+  "$BLOOD" pkg lock
   "$BLOOD" pkg fetch
   "$BLOOD" check my_film.blood
-  "$BLOOD" test my_film_tests.blood
+  BLOOD_RT_NOCACHE=1 "$BLOOD" test my_film_tests.blood
   if [[ "$DO_BUILD" -eq 1 ]]; then
     "$BLOOD" build my_film.main -o "$WORK/my_film"
+    "$WORK/my_film" --still "$WORK/cup.png" --at f57
+    test -s "$WORK/cup.png"
     if [[ -n "$OUT_PNG" ]]; then
-      "$WORK/my_film" --stills "$WORK/stills" --at f90
-      cp "$WORK/stills/f90.png" "$OUT_PNG"
+      cp "$WORK/cup.png" "$OUT_PNG"
     fi
   fi
 )
