@@ -271,6 +271,9 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
     out.push("\"height_px\":${spec.height_px.to_u64()},\"scale\":${spec.scale.factor()}},")
     append_timeline_json(mut out, scene.tl, scene.cuts, scene.duration_ns, spec.fps, t_ns)
     let cam = append_camera_json(mut out, scene.camera, spec, h.stage, t_ns)
+    let draw_hash = DUMP_FNV_OFFSET
+    let tag_accs: Vec<TagBoundsAcc> = Vec.with_capacity(h.stage.semantic_tags.len())
+    for _ in 0..h.stage.semantic_tags.len() { tag_accs.push(TagBoundsAcc {}) }
 
     out.push("\"runs\":[")
     let first_run = true
@@ -287,22 +290,42 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
         if !(rw > 0.0 && rh > 0.0) { continue }
         let .Some(ca) = resolve_run_clip(tr, h.fb.clips.view_of()) else { continue }
         let .Some((vis, has_clip)) = clip_visible_rect(ui.Rect.new(rx, ry, rw, rh), ca) else { continue }
+        let cx = ca[0]; let cy = ca[1]; let cw = ca[2]; let ch = ca[3]
 
         if !first_run { out.push(",") }
         first_run = false
         let txt_q = std.json.encode(decode_run_text(bytes, tr.byte_off, tr.byte_len))
-        let clip_s = if has_clip { fmt_rect_json(ca[0], ca[1], ca[2], ca[3]) } else { "null" }
+        let clip_s = if has_clip { fmt_rect_json(cx, cy, cw, ch) } else { "null" }
         let alpha = finite_f32(a_u8.to_f32() / 255.0)
         let size_pt = finite_f32(tr.size_milli.to_f32() / 64.0)
         let overlay_s = if (tr.align & 128u8) != 0u8 { "true" } else { "false" }
         let align_val = (tr.align & 3u8).to_u64()
         let src = if i < sources.runs.len() { sources.runs[i] } else { LayoutSource {} }
         let vr = map_layer_rect(h.stage.layers, src.layer, vis)
-        out.push("{\"index\":$i,${layout_source_json(src)},\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
+        let mapped_full = map_layer_rect(h.stage.layers, src.layer, ui.Rect.new(rx, ry, rw, rh))
+        let eff_size_pt = finite_f32(size_pt * layer_scale_factor(h.stage.layers.view_of(), src.layer))
+        let tags_s = format_node_tags_json(src.node, h.stage.semantic_tags.view_of())
+        let fits = if has_clip {
+            rx >= cx - 0.5 && ry >= cy - 0.5 && rx + rw <= cx + cw + 0.5 && ry + rh <= cy + ch + 0.5
+        } else {
+            mapped_full.x >= -0.5 && mapped_full.y >= -0.5 && mapped_full.x + mapped_full.w <= vw + 0.5 && mapped_full.y + mapped_full.h <= vh + 0.5
+        }
+        if layer_is_visible(h.stage.layers.view_of(), src.layer) {
+            draw_hash = hash_run_draw(
+                draw_hash, ui.Rect.new(rx, ry, rw, rh), has_clip, ui.Rect.new(cx, cy, cw, ch),
+                run_clip_index(tr), h.fb.clips.view_of(), tr, bytes,
+                src.layer, h.stage.layers.view_of(), mapped_full,
+            )
+            let sig = bucket_sig_run(mapped_full.w, mapped_full.h, eff_size_pt, tr.rgba, tr.face)
+            let gmask = viewport_grid_mask(vr, vw, vh)
+            record_node_tags(src.node, h.stage.semantic_tags.view_of(), mut tag_accs, mapped_full, vr, .Run, sig, gmask)
+        }
+        out.push("{\"index\":$i,${layout_source_json(src)},$tags_s,\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
         out.push("\"visible_rect\":${fmt_rect_json(vis.x, vis.y, vis.w, vis.h)},")
         out.push("\"view_rect\":${fmt_rect_json(vr.x, vr.y, vr.w, vr.h)},")
         out.push("\"margins\":${fmt_margins_json(vis.x, vis.y, vis.w, vis.h, vw, vh)},\"alpha\":$alpha,")
         out.push("\"rgba\":[${tr.rgba[0]},${tr.rgba[1]},${tr.rgba[2]},$a_u8],\"size_pt\":$size_pt,")
+        out.push("\"effective_size_pt\":$eff_size_pt,\"fits\":$fits,")
         out.push("\"face\":${tr.face},\"align\":$align_val,\"loose\":${finite_f32(tr.loose)},\"overlay\":$overlay_s}")
     }
     out.push("],")
@@ -326,16 +349,35 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
 
         let .Some(ca) = resolve_quad_clip(q, h.fb.clips.view_of()) else { continue }
         let .Some((vis, has_clip)) = clip_visible_rect(ui.Rect.new(qx, qy, qw, qh), ca) else { continue }
+        let cx = ca[0]; let cy = ca[1]; let cw = ca[2]; let ch = ca[3]
 
         if !first_box { out.push(",") }
         first_box = false
-        let clip_s = if has_clip { fmt_rect_json(ca[0], ca[1], ca[2], ca[3]) } else { "null" }
-        let rad = finite_f32(std.simd.f16x4.to_array(q.radii)[0].to_f32())
+        let clip_s = if has_clip { fmt_rect_json(cx, cy, cw, ch) } else { "null" }
+        let rads = std.simd.f16x4.to_array(q.radii)
+        let rad = finite_f32(rads[0].to_f32())
+        let max_rad = std.num.max<f32>(
+            std.num.max<f32>(finite_f32(rads[0].to_f32()), finite_f32(rads[1].to_f32())),
+            std.num.max<f32>(finite_f32(rads[2].to_f32()), finite_f32(rads[3].to_f32())),
+        )
         let overlay_s = if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 { "true" } else { "false" }
         let kind_q = std.json.encode(quad_kind_name(q.kind))
         let src = resolve_box_source(i, sources, h.stage)
         let vr = map_layer_rect(h.stage.layers, src.layer, vis)
-        out.push("{\"index\":$i,${layout_source_json(src)},\"kind\":$kind_q,\"flags\":${q.flags},\"overlay\":$overlay_s,")
+        let mapped_full = map_layer_rect(h.stage.layers, src.layer, ui.Rect.new(qx, qy, qw, qh))
+        let tags_s = format_node_tags_json(src.node, h.stage.semantic_tags.view_of())
+        if layer_is_visible(h.stage.layers.view_of(), src.layer) {
+            draw_hash = hash_box_draw(
+                draw_hash, ui.Rect.new(qx, qy, qw, qh), has_clip, ui.Rect.new(cx, cy, cw, ch),
+                quad_clip_index(q), h.fb.clips.view_of(), q,
+                src.layer, h.stage.layers.view_of(), mapped_full,
+            )
+            let sig = bucket_sig_box(q.kind, mapped_full.w, mapped_full.h, max_rad, q.border, q.fill, q.second_ink)
+            let gmask = viewport_grid_mask(vr, vw, vh)
+            let box_kind = if max_rad > 0.0 { NodeTagKind.BoxCurved } else { NodeTagKind.BoxRect }
+            record_node_tags(src.node, h.stage.semantic_tags.view_of(), mut tag_accs, mapped_full, vr, box_kind, sig, gmask)
+        }
+        out.push("{\"index\":$i,${layout_source_json(src)},$tags_s,\"kind\":$kind_q,\"flags\":${q.flags},\"overlay\":$overlay_s,")
         out.push("\"rect\":${fmt_rect_json(qx, qy, qw, qh)},\"clip\":$clip_s,")
         out.push("\"visible_rect\":${fmt_rect_json(vis.x, vis.y, vis.w, vis.h)},")
         out.push("\"view_rect\":${fmt_rect_json(vr.x, vr.y, vr.w, vr.h)},")
@@ -344,7 +386,11 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
     }
     out.push("],")
     append_tags_json(mut out, h.stage, cam, vw, vh)
-    out.push("}")
+    draw_hash = record_stage_tri_shader_tags(
+        h.stage, h.fb, sources.slab_tri_nodes.view_of(), h.slab.shown.id.len(), vw, vh, draw_hash, mut tag_accs,
+    )
+    append_views_json(mut out, h.stage.semantic_tags.view_of(), tag_accs.view_of())
+    out.push(",\"draw_hash\":\"${hex_u64_lower(draw_hash)}\"}")
     out
 }
 
@@ -360,6 +406,17 @@ pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
 ) -> str {
     let h = EvalHarness.for_spec(scene.tl, spec)
     format_layout_frame_json(scene, spec, t_ns, text, mut h)
+}
+
+/// Evaluates `scene` across `times_ns` using one reusable `EvalHarness`, returning
+/// `{"frames":[...]}` in request order with each element matching `dump_layout_json`.
+pub fn dump_layout_many_json<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    times_ns: [u64],
+    text: T,
+) -> str {
+    format_layout_batch_json(scene, spec, times_ns, text)
 }
 
 /// Evaluates `scene` across `times_ns` using one reusable `EvalHarness`, returning

@@ -1,0 +1,735 @@
+/// Semantic view aggregation, geometry/grid telemetry, and order-sensitive FNV-1a `draw_hash`
+/// for `--dump-layout --json`: attributes slab runs/boxes, `Stage.tri`/`Stage.fill_polygon`/
+/// `Stage.fill_shape` triangles, and `Stage.shader` stamps to active `Stage.tag_begin`/
+/// `Stage.tag_end` spans in post-camera, post-layer space.
+namespace bloodshot
+
+priv const DUMP_FNV_OFFSET: u64 = 14695981039346656037u64
+priv const DUMP_FNV_PRIME: u64 = 1099511628211u64
+
+priv struct TagBoundsAcc {
+    has_bounds: bool = false
+    bx0: f32 = 0.0
+    by0: f32 = 0.0
+    bx1: f32 = 0.0
+    by1: f32 = 0.0
+    has_vis: bool = false
+    vx0: f32 = 0.0
+    vy0: f32 = 0.0
+    vx1: f32 = 0.0
+    vy1: f32 = 0.0
+    run_count: u32 = 0u32
+    box_count: u32 = 0u32
+    tri_count: u32 = 0u32
+    shader_count: u32 = 0u32
+    curved_count: u32 = 0u32
+    grid_mask: u64 = 0u64
+    buckets: Vec<u64> = []
+}
+
+@inline @overflow(wrap)
+priv fn fnv_u8(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * DUMP_FNV_PRIME }
+
+@inline @overflow(wrap)
+priv fn fnv_u32(h: u64, v: u32) -> u64 {
+    let x = fnv_u8(h, (v & 255u32).to_u8())
+    x = fnv_u8(x, ((v >> 8u32) & 255u32).to_u8())
+    x = fnv_u8(x, ((v >> 16u32) & 255u32).to_u8())
+    fnv_u8(x, ((v >> 24u32) & 255u32).to_u8())
+}
+
+@inline @overflow(wrap)
+priv fn fnv_u64(h: u64, v: u64) -> u64 {
+    let x = fnv_u32(h, (v & 4294967295u64).to_u32())
+    fnv_u32(x, ((v >> 32u64) & 4294967295u64).to_u32())
+}
+
+@inline @overflow(wrap)
+priv fn fnv_i64(h: u64, v: i64) -> u64 {
+    let neg: u8 = if v < 0 { 1u8 } else { 0u8 }
+    let mag: u64 = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+    fnv_u64(fnv_u8(h, neg), mag)
+}
+
+@inline @overflow(wrap)
+priv fn fnv_coord(h: u64, v: f32) -> u64 {
+    let f = finite_f32(v).to_f64() * 16.0
+    let c = if f < -1.0e12 { -1.0e12 } else if f > 1.0e12 { 1.0e12 } else { f }
+    fnv_i64(h, std.f64.round_ties_even(c).to_i64())
+}
+
+@inline @overflow(wrap)
+priv fn fnv_param(h: u64, v: f32) -> u64 {
+    let f = finite_f32(v).to_f64() * 256.0
+    let c = if f < -1.0e12 { -1.0e12 } else if f > 1.0e12 { 1.0e12 } else { f }
+    fnv_i64(h, std.f64.round_ties_even(c).to_i64())
+}
+
+@inline @overflow(wrap)
+priv fn fnv_rect(h: u64, x: f32, y: f32, w: f32, h_v: f32) -> u64 {
+    fnv_coord(fnv_coord(fnv_coord(fnv_coord(h, x), y), w), h_v)
+}
+
+priv fn quant_rgba_u8(v: f32) -> u8 {
+    std.f64.round_ties_even(ui.clamp01(finite_f32(v)).to_f64() * 255.0).to_u8()
+}
+
+priv fn quant_dim(v: f32) -> u64 {
+    let f = finite_f32(v).to_f64()
+    let c = if f <= 0.0 { 0.0 } else if f > 1.0e9 { 1.0e9 } else { f }
+    std.f64.round_ties_even(c / 12.0).to_u64()
+}
+
+priv fn quant_rad(v: f32) -> u64 {
+    let f = finite_f32(v).to_f64()
+    let c = if f <= 0.0 { 0.0 } else if f > 1.0e9 { 1.0e9 } else { f }
+    std.f64.round_ties_even(c / 4.0).to_u64()
+}
+
+@inline @overflow(wrap)
+priv fn fnv_color_f16x4(h: u64, c: simd<f16, 4>) -> u64 {
+    let a = std.simd.f16x4.to_array(c)
+    let x = fnv_u8(fnv_u8(h, quant_rgba_u8(a[0].to_f32())), quant_rgba_u8(a[1].to_f32()))
+    fnv_u8(fnv_u8(x, quant_rgba_u8(a[2].to_f32())), quant_rgba_u8(a[3].to_f32()))
+}
+
+@inline @overflow(wrap)
+priv fn fnv_radii_f16x4(h: u64, r: simd<f16, 4>) -> u64 {
+    let a = std.simd.f16x4.to_array(r)
+    fnv_coord(fnv_coord(fnv_coord(fnv_coord(h, a[0].to_f32()), a[1].to_f32()), a[2].to_f32()), a[3].to_f32())
+}
+
+@inline @overflow(wrap)
+priv fn fnv_param_f16x4(h: u64, v: simd<f16, 4>) -> u64 {
+    let a = std.simd.f16x4.to_array(v)
+    fnv_param(fnv_param(fnv_param(fnv_param(h, a[0].to_f32()), a[1].to_f32()), a[2].to_f32()), a[3].to_f32())
+}
+
+@overflow(wrap)
+priv fn fnv_bytes(h: u64, bytes: [u8], off: u32, len: u32) -> u64 {
+    let start = off.to_u64()
+    let end = start + len.to_u64()
+    let x = fnv_u32(h, len)
+    if len == 0u32 || end > bytes.len { return x }
+    for i in start..end { x = fnv_u8(x, bytes[i]) }
+    x
+}
+
+priv fn layer_blend_tag(mode: bloodshot.gpu.LayerBlend) -> u8 {
+    match mode {
+        bloodshot.gpu.LayerBlend.Normal => 0u8
+        bloodshot.gpu.LayerBlend.Multiply => 1u8
+        bloodshot.gpu.LayerBlend.Screen => 2u8
+        bloodshot.gpu.LayerBlend.Overlay => 3u8
+        bloodshot.gpu.LayerBlend.Add => 4u8
+        bloodshot.gpu.LayerBlend.Difference => 5u8
+        bloodshot.gpu.LayerBlend.SoftLight => 6u8
+        bloodshot.gpu.LayerBlend.Darken => 7u8
+        bloodshot.gpu.LayerBlend.Lighten => 8u8
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_layer_xform(h: u64, x: bloodshot.gpu.LayerTransform) -> u64 {
+    let a = fnv_param(fnv_param(fnv_param(fnv_param(h, x.tx), x.ty), x.sx), x.sy)
+    a = fnv_param(fnv_param(fnv_param(a, x.rotate_deg), x.anchor_x), x.anchor_y)
+    a = fnv_u8(fnv_param(fnv_param(a, x.opacity), x.blur_px), layer_blend_tag(x.blend))
+    a = fnv_i64(a, x.matte_route.to_i64())
+    match x.affine_basis() {
+        .Some(m) => fnv_param(fnv_param(fnv_param(fnv_param(fnv_u8(a, 1u8), m.xx), m.xy), m.yx), m.yy)
+        .None => fnv_u8(a, 0u8)
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_layer_opt(h: u64, layer_opt: Option<u64>, layers: [bloodshot.gpu.LayerInst]) -> u64 {
+    let .Some(k) = layer_opt else { return fnv_u8(h, 0u8) }
+    let x = fnv_u64(fnv_u8(h, 1u8), k)
+    if k >= layers.len { return x }
+    let l = layers[k]
+    x = fnv_layer_xform(x, l.xform)
+    x = fnv_layer_xform(fnv_u32(x, l.isolation), l.outer)
+    x = match l.adjustment {
+        .Some(c) => fnv_param(fnv_param(fnv_param(fnv_param(fnv_u8(x, 1u8), c.r), c.g), c.b), c.a)
+        .None => fnv_u8(x, 0u8)
+    }
+    x = fnv_u8(fnv_u64(x, l.effects.count), if l.effects.weighted { 1u8 } else { 0u8 })
+    let fx = l.effects.packed()
+    for i in 0..fx.len { x = fnv_param(x, fx[i]) }
+    x
+}
+
+@inline @overflow(wrap)
+priv fn fnv_clip_radii(h: u64, clip_ix: Option<u64>, clips: [ui.engine.ClipRect]) -> u64 {
+    let .Some(ci) = clip_ix else { return fnv_u8(h, 0u8) }
+    if ci >= clips.len { return fnv_u8(h, 0u8) }
+    let r = std.simd.f32x4.to_array(clips[ci].radii)
+    fnv_coord(fnv_coord(fnv_coord(fnv_coord(fnv_u8(h, 1u8), r[0]), r[1]), r[2]), r[3])
+}
+
+@inline
+priv fn run_clip_index(tr: ui.engine.TextRun) -> Option<u64> {
+    if (tr.align & ui.engine.RUN_CLIP_INDEX) == 0u8 { return .None }
+    let cix = std.simd.f32x4.to_array(tr.clip)[0].to_bits()
+    if cix == ui.engine.NO_CLIP { .None } else { .Some(cix.to_u64()) }
+}
+
+@inline
+priv fn quad_clip_index(q: ui.engine.QuadInst) -> Option<u64> {
+    if (q.flags & ui.engine.QUAD_CLIP_INDEX) == 0u32 { return .None }
+    .Some((q.flags >> 16u32).to_u64())
+}
+
+priv fn hex_u64_lower(v: u64) -> str {
+    let digits: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let buf: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        buf.push(digits[(v >> shift) & 15u64])
+    }
+    try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for i in 0..xs.len() {
+        if xs[i] == v { return }
+    }
+    xs.push(v)
+}
+
+/// 40-bit bitmask of an 8x5 logical viewport grid (`bit = row * 8 + col`, `row in 0..5`,
+/// `col in 0..8`) intersected by `vis_r` clipped to `[0, vw] x [0, vh]`.
+priv fn viewport_grid_mask(vis_r: ui.Rect, vw: f32, vh: f32) -> u64 {
+    if !(vw > 0.0 && vh > 0.0) { return 0u64 }
+    let x0 = finite_f32(vis_r.x); let y0 = finite_f32(vis_r.y)
+    let x1 = finite_f32(vis_r.x + vis_r.w); let y1 = finite_f32(vis_r.y + vis_r.h)
+    let ix0 = std.num.max<f32>(0.0, x0); let iy0 = std.num.max<f32>(0.0, y0)
+    let ix1 = std.num.min<f32>(vw, x1); let iy1 = std.num.min<f32>(vh, y1)
+    if !(ix1 > ix0 && iy1 > iy0) { return 0u64 }
+    let mask = 0u64
+    for row in 0..5 {
+        let cy0 = vh * row.to_f32() / 5.0
+        let cy1 = vh * (row + 1).to_f32() / 5.0
+        if !(cy1 > iy0 && cy0 < iy1) { continue }
+        for col in 0..8 {
+            let cx0 = vw * col.to_f32() / 8.0
+            let cx1 = vw * (col + 1).to_f32() / 8.0
+            if cx1 > ix0 && cx0 < ix1 { mask = mask | (1u64 << (row * 8 + col)) }
+        }
+    }
+    mask
+}
+
+@overflow(wrap)
+priv fn bucket_sig_run(w: f32, h: f32, eff_size_pt: f32, rgba: [u8; 4], face: u8) -> u64 {
+    let s = fnv_u64(fnv_u64(fnv_u8(DUMP_FNV_OFFSET, 1u8), quant_dim(w)), quant_dim(h))
+    s = fnv_u64(s, quant_rad(eff_size_pt))
+    s = fnv_u8(fnv_u8(fnv_u8(fnv_u8(s, rgba[0]), rgba[1]), rgba[2]), rgba[3])
+    fnv_u8(s, face)
+}
+
+@overflow(wrap)
+priv fn bucket_sig_box(
+    kind: u32, w: f32, h: f32, max_rad: f32,
+    border: simd<f16, 4>, fill: simd<f16, 4>, second_ink: simd<f16, 4>,
+) -> u64 {
+    let s = fnv_u32(fnv_u8(DUMP_FNV_OFFSET, 2u8), kind)
+    s = fnv_u64(fnv_u64(fnv_u64(s, quant_dim(w)), quant_dim(h)), quant_rad(max_rad))
+    fnv_color_f16x4(fnv_color_f16x4(fnv_param_f16x4(s, border), fill), second_ink)
+}
+
+@overflow(wrap)
+priv fn bucket_sig_tri_group(
+    w: f32, h: f32, tri_count: u32, ink_a: simd<f16, 4>, ink_b: simd<f16, 4>, ink_c: simd<f16, 4>,
+) -> u64 {
+    let s = fnv_u64(fnv_u64(fnv_u32(fnv_u8(DUMP_FNV_OFFSET, 3u8), tri_count), quant_dim(w)), quant_dim(h))
+    fnv_color_f16x4(fnv_color_f16x4(fnv_color_f16x4(s, ink_a), ink_b), ink_c)
+}
+
+priv fn shader_is_curved(kind: bloodshot.gpu.ShaderKind) -> bool {
+    match kind {
+        bloodshot.gpu.ShaderKind.Surface { surface } => finite_f32(surface.radius) > 0.0
+        bloodshot.gpu.ShaderKind.CausticDrop { .. } => true
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn bucket_sig_shader(w: f32, h: f32, sh: bloodshot.gpu.ShaderInst) -> u64 {
+    let s = fnv_u8(fnv_u64(fnv_u64(fnv_u8(DUMP_FNV_OFFSET, 4u8), quant_dim(w)), quant_dim(h)), quant_rgba_u8(sh.alpha))
+    match sh.kind {
+        bloodshot.gpu.ShaderKind.CausticBar { sheet, .. } => fnv_u8(fnv_u8(s, 1u8), if sheet { 1u8 } else { 0u8 })
+        bloodshot.gpu.ShaderKind.CausticDrop { sheet, solid, .. } => {
+            fnv_u8(fnv_u8(s, 2u8), (if sheet { 1u8 } else { 0u8 }) | (if solid { 2u8 } else { 0u8 }))
+        }
+        bloodshot.gpu.ShaderKind.Surface { surface } => {
+            let x = fnv_u64(fnv_u8(fnv_u8(s, 3u8), surface.style.index().to_u8()), quant_rad(surface.radius))
+            x = fnv_u8(fnv_u8(x, quant_rgba_u8(surface.tint.r)), quant_rgba_u8(surface.tint.g))
+            fnv_u8(fnv_u8(x, quant_rgba_u8(surface.tint.b)), quant_rgba_u8(surface.tint.a))
+        }
+        bloodshot.gpu.ShaderKind.OpticalBeam { tint, .. } => {
+            let x = fnv_u8(fnv_u8(fnv_u8(s, 4u8), quant_rgba_u8(tint.r)), quant_rgba_u8(tint.g))
+            fnv_u8(fnv_u8(x, quant_rgba_u8(tint.b)), quant_rgba_u8(tint.a))
+        }
+        bloodshot.gpu.ShaderKind.HatchSpan { ink, .. } => {
+            let x = fnv_u8(fnv_u8(fnv_u8(s, 5u8), quant_rgba_u8(ink.r)), quant_rgba_u8(ink.g))
+            fnv_u8(fnv_u8(x, quant_rgba_u8(ink.b)), quant_rgba_u8(ink.a))
+        }
+        bloodshot.gpu.ShaderKind.InkWater { .. } => fnv_u8(s, 6u8)
+        bloodshot.gpu.ShaderKind.Custom { shader_id, .. } => fnv_u32(fnv_u8(s, 7u8), shader_id)
+        bloodshot.gpu.ShaderKind.Field { field, .. } => fnv_u64(fnv_u8(s, 8u8), field.index())
+    }
+}
+
+@overflow(wrap)
+priv fn hash_run_draw(
+    h: u64,
+    rect: ui.Rect,
+    has_clip: bool,
+    clip: ui.Rect,
+    clip_ix: Option<u64>,
+    clips: [ui.engine.ClipRect],
+    tr: ui.engine.TextRun,
+    bytes: [u8],
+    layer_opt: Option<u64>,
+    layers: [bloodshot.gpu.LayerInst],
+    mapped: ui.Rect,
+) -> u64 {
+    let x = fnv_rect(fnv_rect(fnv_u8(h, 1u8), rect.x, rect.y, rect.w, rect.h), mapped.x, mapped.y, mapped.w, mapped.h)
+    x = fnv_u8(x, if has_clip { 1u8 } else { 0u8 })
+    if has_clip { x = fnv_rect(x, clip.x, clip.y, clip.w, clip.h) }
+    x = fnv_clip_radii(x, clip_ix, clips)
+    let sh = std.simd.f32x2.to_array(tr.shift)
+    x = fnv_param(fnv_param(fnv_param(fnv_param(x, sh[0]), sh[1]), tr.loose), tr.fade_y)
+    if (tr.align & ui.engine.RUN_BANDED) != 0u8 {
+        let raw = std.simd.f32x4.to_array(tr.clip)
+        x = fnv_param(fnv_param(fnv_u32(fnv_u8(x, 1u8), raw[1].to_bits()), raw[2]), raw[3])
+    } else {
+        x = fnv_u8(x, 0u8)
+    }
+    x = fnv_u8(fnv_u8(fnv_u8(fnv_u8(x, tr.rgba[0]), tr.rgba[1]), tr.rgba[2]), tr.rgba[3])
+    x = fnv_u8(fnv_u8(fnv_u32(x, tr.size_milli.to_u32()), tr.face), tr.align)
+    x = fnv_bytes(x, bytes, tr.byte_off, tr.byte_len)
+    fnv_layer_opt(x, layer_opt, layers)
+}
+
+@overflow(wrap)
+priv fn hash_box_draw(
+    h: u64,
+    rect: ui.Rect,
+    has_clip: bool,
+    clip: ui.Rect,
+    clip_ix: Option<u64>,
+    clips: [ui.engine.ClipRect],
+    q: ui.engine.QuadInst,
+    layer_opt: Option<u64>,
+    layers: [bloodshot.gpu.LayerInst],
+    mapped: ui.Rect,
+) -> u64 {
+    let x = fnv_u32(fnv_u32(fnv_u8(h, 2u8), q.kind), q.flags)
+    x = fnv_rect(fnv_rect(x, rect.x, rect.y, rect.w, rect.h), mapped.x, mapped.y, mapped.w, mapped.h)
+    x = fnv_u8(x, if has_clip { 1u8 } else { 0u8 })
+    if has_clip { x = fnv_rect(x, clip.x, clip.y, clip.w, clip.h) }
+    x = fnv_clip_radii(x, clip_ix, clips)
+    x = fnv_param_f16x4(x, q.border)
+    x = fnv_color_f16x4(fnv_color_f16x4(fnv_color_f16x4(x, q.fill), q.second_ink), q.shadow)
+    x = fnv_radii_f16x4(x, q.radii)
+    fnv_layer_opt(x, layer_opt, layers)
+}
+
+@overflow(wrap)
+priv fn hash_tri_draw(
+    h: u64, tag_byte: u8, tr: ui.engine.TriInst, clipped: bool, vis_local: ui.Rect,
+    clip_ix: Option<u64>, clips: [ui.engine.ClipRect],
+    layer_opt: Option<u64>, layers: [bloodshot.gpu.LayerInst], mapped: ui.Rect,
+) -> u64 {
+    let a = std.simd.f32x2.to_array(tr.a)
+    let b = std.simd.f32x2.to_array(tr.b)
+    let c = std.simd.f32x2.to_array(tr.c)
+    let x = fnv_coord(fnv_coord(fnv_u8(h, tag_byte), a[0]), a[1])
+    x = fnv_coord(fnv_coord(fnv_coord(fnv_coord(x, b[0]), b[1]), c[0]), c[1])
+    x = fnv_rect(x, mapped.x, mapped.y, mapped.w, mapped.h)
+    x = fnv_color_f16x4(fnv_color_f16x4(fnv_color_f16x4(x, tr.ink_a), tr.ink_b), tr.ink_c)
+    x = fnv_u32(x, std.simd.u32x4.to_array(tr.meta)[1])
+    x = fnv_u8(x, if clipped { 1u8 } else { 0u8 })
+    if clipped { x = fnv_rect(x, vis_local.x, vis_local.y, vis_local.w, vis_local.h) }
+    x = fnv_clip_radii(x, clip_ix, clips)
+    fnv_layer_opt(x, layer_opt, layers)
+}
+
+@overflow(wrap)
+priv fn hash_shader_draw(
+    h: u64, sh: bloodshot.gpu.ShaderInst, layer_opt: Option<u64>,
+    layers: [bloodshot.gpu.LayerInst], mapped: ui.Rect, mut words: Vec<f32>,
+) -> u64 {
+    words.clear()
+    sh.pack_into(false, mut words)
+    let x = fnv_u64(fnv_u8(h, 4u8), words.len())
+    for k in 0..words.len() { x = fnv_param(x, words[k]) }
+    x = fnv_rect(x, mapped.x, mapped.y, mapped.w, mapped.h)
+    fnv_layer_opt(x, layer_opt, layers)
+}
+
+priv fn include_bounds(mut has: bool, mut x0: f32, mut y0: f32, mut x1: f32, mut y1: f32, r: ui.Rect) {
+    let rx0 = finite_f32(r.x); let ry0 = finite_f32(r.y)
+    let rx1 = finite_f32(r.x + r.w); let ry1 = finite_f32(r.y + r.h)
+    if !has {
+        has = true; x0 = rx0; y0 = ry0; x1 = rx1; y1 = ry1
+    } else {
+        x0 = std.num.min<f32>(x0, rx0); y0 = std.num.min<f32>(y0, ry0)
+        x1 = std.num.max<f32>(x1, rx1); y1 = std.num.max<f32>(y1, ry1)
+    }
+}
+
+priv fn include_tag_bounds(mut accs: Vec<TagBoundsAcc>, ti: u64, full_r: ui.Rect, vis_r: ui.Rect) {
+    include_bounds(mut accs[ti].has_bounds, mut accs[ti].bx0, mut accs[ti].by0, mut accs[ti].bx1, mut accs[ti].by1, full_r)
+    include_bounds(mut accs[ti].has_vis, mut accs[ti].vx0, mut accs[ti].vy0, mut accs[ti].vx1, mut accs[ti].vy1, vis_r)
+}
+
+priv fn layer_is_visible(layers: [bloodshot.gpu.LayerInst], layer_idx: Option<u64>) -> bool {
+    let .Some(k) = layer_idx else { return true }
+    if k >= layers.len { return true }
+    layers[k].visible()
+}
+
+priv fn layer_transform_scale(x: bloodshot.gpu.LayerTransform) -> f32 {
+    if x.affine_basis() is .Some(m) {
+        let d = m.det().abs()
+        return if d > 0.0 { std.f64.sqrt(d).to_f32() } else { 0.0 }
+    }
+    std.f32.sqrt((x.sx * x.sy).abs())
+}
+
+/// Geometric-mean linear scale (`sqrt(|det|)`) of `layers[layer_idx]` (including `outer` when
+/// isolated), representing effective rendered font scale under pre-comp layer transforms.
+priv fn layer_scale_factor(layers: [bloodshot.gpu.LayerInst], layer_idx: Option<u64>) -> f32 {
+    let .Some(k) = layer_idx else { return 1.0 }
+    if k >= layers.len { return 1.0 }
+    let l = layers[k]
+    let s = layer_transform_scale(l.xform)
+    if l.isolation == 0u32 { s } else { s * layer_transform_scale(l.outer) }
+}
+
+priv fn map_layer_inst_point(l: bloodshot.gpu.LayerInst, px: f32, py: f32) -> (f32, f32) {
+    let p = l.xform.map_point(px, py)
+    if l.isolation == 0u32 { p } else { l.outer.map_point(p.0, p.1) }
+}
+
+priv fn map_tri_bounds_for_layer(
+    a: [f32; 2], b: [f32; 2], c: [f32; 2], layers: [bloodshot.gpu.LayerInst], layer_idx: Option<u64>,
+) -> ui.Rect {
+    let (ax, ay, bx, by, cx, cy) = match layer_idx {
+        .Some(k) => {
+            if k < layers.len {
+                let l = layers[k]
+                let pa = map_layer_inst_point(l, a[0], a[1])
+                let pb = map_layer_inst_point(l, b[0], b[1])
+                let pc = map_layer_inst_point(l, c[0], c[1])
+                (pa.0, pa.1, pb.0, pb.1, pc.0, pc.1)
+            } else { (a[0], a[1], b[0], b[1], c[0], c[1]) }
+        }
+        .None => (a[0], a[1], b[0], b[1], c[0], c[1])
+    }
+    let x0 = std.num.min<f32>(ax, std.num.min<f32>(bx, cx))
+    let y0 = std.num.min<f32>(ay, std.num.min<f32>(by, cy))
+    let x1 = std.num.max<f32>(ax, std.num.max<f32>(bx, cx))
+    let y1 = std.num.max<f32>(ay, std.num.max<f32>(by, cy))
+    ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+priv fn format_node_tags_json(node: Option<u64>, tags: [SemanticTag]) -> str {
+    let out = "\"tags\":["
+    if node is .Some(n) {
+        let first = true
+        for ti in 0..tags.len {
+            let t = tags[ti]
+            if n >= t.node_lo && n < t.node_hi {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(t.name))
+            }
+        }
+    }
+    out.push("]")
+    out
+}
+
+@derive(Copy)
+priv enum NodeTagKind { Run, BoxRect, BoxCurved }
+
+priv fn record_node_tags(
+    node: Option<u64>, tags: [SemanticTag], mut accs: Vec<TagBoundsAcc>,
+    full_r: ui.Rect, vis_r: ui.Rect, kind: NodeTagKind, bucket_sig: u64, grid_mask: u64,
+) {
+    let .Some(n) = node else { return }
+    for ti in 0..tags.len {
+        let t = tags[ti]
+        if n >= t.node_lo && n < t.node_hi {
+            match kind {
+                .Run => accs[ti].run_count += 1u32
+                .BoxRect => accs[ti].box_count += 1u32
+                .BoxCurved => { accs[ti].box_count += 1u32; accs[ti].curved_count += 1u32 }
+            }
+            accs[ti].grid_mask = accs[ti].grid_mask | grid_mask
+            push_unique_u64(mut accs[ti].buckets, bucket_sig)
+            include_tag_bounds(mut accs, ti, full_r, vis_r)
+        }
+    }
+}
+
+priv fn same_tri_tags(a: u64, b: u64, tags: [SemanticTag]) -> bool {
+    for ti in 0..tags.len {
+        let t = tags[ti]
+        if (a >= t.tri_lo && a < t.tri_hi) != (b >= t.tri_lo && b < t.tri_hi) { return false }
+    }
+    true
+}
+
+@inline
+priv fn pt2_eq(u: [f32; 2], v: [f32; 2]) -> bool { u[0] == v[0] && u[1] == v[1] }
+
+/// True only when consecutive raw `Stage.tri` triangles share an edge (either a fan apex + spoke
+/// edge or >= 2 matching vertices on an interior sharp seam), preventing disjoint flat shapes
+/// with sharp-edge flags from falsely merging into a >2-triangle curved span.
+priv fn raw_tris_chained(prev: ui.engine.TriInst, cur: ui.engine.TriInst) -> bool {
+    let pa = std.simd.f32x2.to_array(prev.a)
+    let pb = std.simd.f32x2.to_array(prev.b)
+    let pc = std.simd.f32x2.to_array(prev.c)
+    let ca = std.simd.f32x2.to_array(cur.a)
+    let cb = std.simd.f32x2.to_array(cur.b)
+    let cc = std.simd.f32x2.to_array(cur.c)
+    if pt2_eq(pa, ca) && pt2_eq(pc, cb) { return true }
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let pf = std.simd.u32x4.to_array(prev.meta)[1]
+    let cf = std.simd.u32x4.to_array(cur.meta)[1]
+    if (pf & sharp) == 0u32 || (cf & sharp) == 0u32 { return false }
+    let shared = (if pt2_eq(ca, pa) || pt2_eq(ca, pb) || pt2_eq(ca, pc) { 1u32 } else { 0u32 })
+        + (if pt2_eq(cb, pa) || pt2_eq(cb, pb) || pt2_eq(cb, pc) { 1u32 } else { 0u32 })
+        + (if pt2_eq(cc, pa) || pt2_eq(cc, pb) || pt2_eq(cc, pc) { 1u32 } else { 0u32 })
+    shared >= 2u32
+}
+
+/// Partition `0..avail_tris` into ordered atomic shape spans: explicit `stage.tri_groups` from
+/// `fill_polygon`/`fill_shape`/`fill_quad_gradient`/`draw_project_gradient`, plus edge-connected
+/// fan runs for raw `Stage.tri`.
+priv fn collect_tri_spans(
+    stage: Stage,
+    fb: ui.engine.FrameBuffers,
+    tri_base: u64,
+    avail_tris: u64,
+) -> Vec<TriSpan> {
+    let spans: Vec<TriSpan> = []
+    let groups = stage.tri_groups.view_of()
+    let layers = stage.layers.view_of()
+    let tags = stage.semantic_tags.view_of()
+    let gi: u64 = 0
+    let idx: u64 = 0
+    while idx < avail_tris {
+        while gi < groups.len && groups[gi].hi.to_u64() <= idx { gi += 1 }
+        if gi < groups.len && groups[gi].lo.to_u64() <= idx {
+            let hi = std.num.min<u64>(groups[gi].hi.to_u64(), avail_tris)
+            if hi > idx { spans.push(TriSpan { lo: idx.to_u32(), hi: hi.to_u32() }) }
+            idx = hi
+            gi += 1
+            continue
+        }
+        let limit = if gi < groups.len { std.num.min<u64>(groups[gi].lo.to_u64(), avail_tris) } else { avail_tris }
+        let end = idx + 1
+        let l0 = bloodshot.gpu.layer_of_tri(layers, idx)
+        while end < limit {
+            if bloodshot.gpu.layer_of_tri(layers, end) != l0 { break }
+            if !same_tri_tags(idx, end, tags) { break }
+            if !raw_tris_chained(fb.tris[tri_base + end - 1], fb.tris[tri_base + end]) { break }
+            end += 1
+        }
+        spans.push(TriSpan { lo: idx.to_u32(), hi: end.to_u32() })
+        idx = end
+    }
+    spans
+}
+
+/// Validates visibility and clip for `tr`, returning `Some((a, b, c, clipped, vis_local, clip_ix))`.
+priv fn resolve_visible_tri(
+    tr: ui.engine.TriInst,
+    clips: [ui.engine.ClipRect],
+) -> Option<([f32; 2], [f32; 2], [f32; 2], bool, ui.Rect, Option<u64>)> {
+    let ia = std.simd.f16x4.to_array(tr.ink_a)[3].to_f32()
+    let ib = std.simd.f16x4.to_array(tr.ink_b)[3].to_f32()
+    let ic = std.simd.f16x4.to_array(tr.ink_c)[3].to_f32()
+    let alpha = ui.clamp01(std.num.max<f32>(ia, std.num.max<f32>(ib, ic)))
+    if !(alpha > 0.001) { return .None }
+    let a = std.simd.f32x2.to_array(tr.a)
+    let b = std.simd.f32x2.to_array(tr.b)
+    let c = std.simd.f32x2.to_array(tr.c)
+    if !(std.f32.is_finite(a[0]) && std.f32.is_finite(a[1])
+        && std.f32.is_finite(b[0]) && std.f32.is_finite(b[1])
+        && std.f32.is_finite(c[0]) && std.f32.is_finite(c[1])) {
+        return .None
+    }
+    let x0 = std.num.min<f32>(a[0], std.num.min<f32>(b[0], c[0]))
+    let y0 = std.num.min<f32>(a[1], std.num.min<f32>(b[1], c[1]))
+    let x1 = std.num.max<f32>(a[0], std.num.max<f32>(b[0], c[0]))
+    let y1 = std.num.max<f32>(a[1], std.num.max<f32>(b[1], c[1]))
+    let tw = x1 - x0; let th = y1 - y0
+    if !(tw > 0.0 && th > 0.0) { return .None }
+    let clip_ix_raw = std.simd.u32x4.to_array(tr.meta)[0]
+    let clip_ix_opt: Option<u64> = .None
+    let clipped = false
+    let vis_local = ui.Rect.new(x0, y0, tw, th)
+    if clip_ix_raw != ui.engine.NO_CLIP {
+        let ci = clip_ix_raw.to_u64()
+        if ci >= clips.len { return .None }
+        clip_ix_opt = .Some(ci)
+        let ca = std.simd.f32x4.to_array(clips[ci].rect)
+        let no_clip = ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0
+        if !no_clip {
+            if !(ca[2] > 0.0 && ca[3] > 0.0) { return .None }
+            let vx0 = std.num.max<f32>(x0, ca[0])
+            let vy0 = std.num.max<f32>(y0, ca[1])
+            let vw_vis = ui.nonneg_f32(std.num.min<f32>(x1, ca[0] + ca[2]) - vx0)
+            let vh_vis = ui.nonneg_f32(std.num.min<f32>(y1, ca[1] + ca[3]) - vy0)
+            if !(vw_vis > 0.0 && vh_vis > 0.0) { return .None }
+            clipped = true
+            vis_local = ui.Rect.new(vx0, vy0, vw_vis, vh_vis)
+        }
+    }
+    .Some((a, b, c, clipped, vis_local, clip_ix_opt))
+}
+
+/// Hashes slab/stage triangles and `Stage.shaders` into `draw_hash`, and attributes stage
+/// triangles and shader stamps to active `SemanticTag` spans with curved, bucket, and 8x5 grid
+/// telemetry in post-camera, post-layer space.
+priv fn record_stage_tri_shader_tags(
+    stage: Stage,
+    fb: ui.engine.FrameBuffers,
+    slab_tri_nodes: [u64],
+    shown_nodes: u64,
+    vw: f32,
+    vh: f32,
+    draw_hash_in: u64,
+    mut accs: Vec<TagBoundsAcc>,
+) -> u64 {
+    let draw_hash = draw_hash_in
+    let tags = stage.semantic_tags.view_of()
+    let layers = stage.layers.view_of()
+    let clips = fb.clips.view_of()
+    let tri_base = slab_tri_nodes.len
+
+    // Hash slab-emitted triangles ahead of `tri_base` with their exact owning node's layer transform & visibility.
+    let slab_end = std.num.min<u64>(tri_base, fb.tris.len())
+    for i in 0..slab_end {
+        let tr = fb.tris[i]
+        let .Some((a, b, c, clipped, vis_local, clip_ix)) = resolve_visible_tri(tr, clips) else { continue }
+        let node = slab_tri_nodes[i]
+        let layer_opt: Option<u64> = if node < shown_nodes { bloodshot.gpu.layer_of_node(layers, node) } else { .None }
+        if !layer_is_visible(layers, layer_opt) { continue }
+        let mapped_full = map_tri_bounds_for_layer(a, b, c, layers, layer_opt)
+        draw_hash = hash_tri_draw(draw_hash, 5u8, tr, clipped, vis_local, clip_ix, clips, layer_opt, layers, mapped_full)
+    }
+
+    // Stage triangles sit immediately after slab-encoded triangles in `fb.tris`.
+    let avail_tris = if fb.tris.len() > tri_base {
+        std.num.min<u64>(stage.tris.len(), fb.tris.len() - tri_base)
+    } else { 0 }
+    let spans = collect_tri_spans(stage, fb, tri_base, avail_tris)
+    for si in 0..spans.len() {
+        let sp = spans[si]
+        let lo = sp.lo.to_u64()
+        let hi = sp.hi.to_u64()
+        let vis_tris = 0u32
+        let grp_has = false
+        let gx0: f32 = 0.0; let gy0: f32 = 0.0; let gx1: f32 = 0.0; let gy1: f32 = 0.0
+        let first_ia = fb.tris[tri_base + lo].ink_a
+        let first_ib = fb.tris[tri_base + lo].ink_b
+        let first_ic = fb.tris[tri_base + lo].ink_c
+
+        for i in lo..hi {
+            let tr = fb.tris[tri_base + i]
+            let .Some((a, b, c, clipped, vis_local, clip_ix)) = resolve_visible_tri(tr, clips) else { continue }
+            let layer_opt = bloodshot.gpu.layer_of_tri(layers, i)
+            if !layer_is_visible(layers, layer_opt) { continue }
+            let mapped_full = map_tri_bounds_for_layer(a, b, c, layers, layer_opt)
+            let mapped_vis = if clipped { map_layer_rect(layers, layer_opt, vis_local) } else { mapped_full }
+            draw_hash = hash_tri_draw(draw_hash, 3u8, tr, clipped, vis_local, clip_ix, clips, layer_opt, layers, mapped_full)
+            if vis_tris == 0u32 {
+                first_ia = tr.ink_a; first_ib = tr.ink_b; first_ic = tr.ink_c
+            }
+            vis_tris += 1u32
+            include_bounds(mut grp_has, mut gx0, mut gy0, mut gx1, mut gy1, mapped_full)
+            let gmask = viewport_grid_mask(mapped_vis, vw, vh)
+            for ti in 0..tags.len {
+                let t = tags[ti]
+                if i >= t.tri_lo && i < t.tri_hi {
+                    accs[ti].tri_count += 1u32
+                    accs[ti].grid_mask = accs[ti].grid_mask | gmask
+                    include_tag_bounds(mut accs, ti, mapped_full, mapped_vis)
+                }
+            }
+        }
+        if vis_tris > 0u32 && tags.len > 0 {
+            let sig = bucket_sig_tri_group(gx1 - gx0, gy1 - gy0, vis_tris, first_ia, first_ib, first_ic)
+            for ti in 0..tags.len {
+                let t = tags[ti]
+                if lo < t.tri_hi && hi > t.tri_lo {
+                    if vis_tris > 2u32 { accs[ti].curved_count += 1u32 }
+                    push_unique_u64(mut accs[ti].buckets, sig)
+                }
+            }
+        }
+    }
+
+    let sh_words: Vec<f32> = Vec.with_capacity(48)
+    for i in 0..stage.shaders.len() {
+        let sh = stage.shaders[i]
+        if !(sh.alpha >= 0.004 && sh.rect.w > 0.0 && sh.rect.h > 0.0) { continue }
+        if !(std.f32.is_finite(sh.rect.x) && std.f32.is_finite(sh.rect.y)
+            && std.f32.is_finite(sh.rect.w) && std.f32.is_finite(sh.rect.h)) {
+            continue
+        }
+        let layer_opt = bloodshot.gpu.layer_of_shader(layers, i)
+        if !layer_is_visible(layers, layer_opt) { continue }
+        let mapped = map_layer_rect(layers, layer_opt, sh.rect)
+        draw_hash = hash_shader_draw(draw_hash, sh, layer_opt, layers, mapped, mut sh_words)
+        if tags.len == 0 { continue }
+        let gmask = viewport_grid_mask(mapped, vw, vh)
+        let is_curved = shader_is_curved(sh.kind)
+        let sig = bucket_sig_shader(mapped.w, mapped.h, sh)
+        for ti in 0..tags.len {
+            let t = tags[ti]
+            if i >= t.shader_lo && i < t.shader_hi {
+                accs[ti].shader_count += 1u32
+                if is_curved { accs[ti].curved_count += 1u32 }
+                accs[ti].grid_mask = accs[ti].grid_mask | gmask
+                push_unique_u64(mut accs[ti].buckets, sig)
+                include_tag_bounds(mut accs, ti, mapped, mapped)
+            }
+        }
+    }
+    draw_hash
+}
+
+priv fn append_views_json(mut out: str, tags: [SemanticTag], accs: [TagBoundsAcc]) {
+    out.push(",\"views\":[")
+    for ti in 0..tags.len {
+        if ti > 0 { out.push(",") }
+        let t = tags[ti]
+        let a = accs[ti]
+        let prims = a.run_count.to_u64() + a.box_count.to_u64() + a.tri_count.to_u64() + a.shader_count.to_u64()
+        let parent_s = match t.parent_index {
+            .Some(pi) => "$pi"
+            .None => "null"
+        }
+        let bounds_s = if a.has_bounds {
+            fmt_rect_json(a.bx0, a.by0, a.bx1 - a.bx0, a.by1 - a.by0)
+        } else { "null" }
+        let vis_s = if a.has_vis {
+            fmt_rect_json(a.vx0, a.vy0, a.vx1 - a.vx0, a.vy1 - a.vy0)
+        } else { "null" }
+        out.push("{\"name\":${std.json.encode(t.name)},\"parent_index\":$parent_s,\"node_lo\":${t.node_lo},\"node_hi\":${t.node_hi},")
+        out.push("\"tri_lo\":${t.tri_lo},\"tri_hi\":${t.tri_hi},\"shader_lo\":${t.shader_lo},\"shader_hi\":${t.shader_hi},")
+        out.push("\"run_count\":${a.run_count},\"box_count\":${a.box_count},\"tri_count\":${a.tri_count},\"shader_count\":${a.shader_count},\"primitive_count\":$prims,")
+        out.push("\"curved_count\":${a.curved_count},\"geometry_buckets\":${a.buckets.len()},\"grid_mask\":${a.grid_mask},")
+        out.push("\"bounds\":$bounds_s,\"visible_bounds\":$vis_s}")
+    }
+    out.push("]")
+}

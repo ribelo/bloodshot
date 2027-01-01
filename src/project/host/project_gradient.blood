@@ -73,8 +73,10 @@ pub fn draw_project_gradient(
     let edges = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
     let r = rect.right()
     let d = rect.bottom()
+    let lo = stage.tris.len()
     stage.tri(ui.engine.tri_inst(rect.x, rect.y, r, d, r, rect.y, tl, br, tr, alpha, ui.engine.NO_CLIP, edges))
     stage.tri(ui.engine.tri_inst(rect.x, rect.y, r, d, rect.x, d, tl, br, bl, alpha, ui.engine.NO_CLIP, edges))
+    stage.record_tri_group(lo, stage.tris.len())
 }
 
 test "project gradient: Metal keeps a transparent stop colorless and angles in physical pixels" {

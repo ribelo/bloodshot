@@ -409,6 +409,14 @@ pub fn layer_of_node(layers: [LayerInst], i: u64) -> Option<u64> {
     .None
 }
 
+/// The pre-comp layer that owns triangle `i`, if any.
+pub fn layer_of_tri(layers: [LayerInst], i: u64) -> Option<u64> {
+    for k in 0..layers.len {
+        if i >= layers[k].tri_lo && i < layers[k].tri_hi { return .Some(k) }
+    }
+    .None
+}
+
 /// The pre-comp layer that owns shader stamp `i`, if any.
 pub fn layer_of_shader(layers: [LayerInst], i: u64) -> Option<u64> {
     for k in 0..layers.len {

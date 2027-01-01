@@ -15,6 +15,33 @@ pub const STAGE_MAX_IMAGES: u64 = 64
 pub const STAGE_MAX_GLIDES: u64 = 96
 /// Maximum queued `Stage.mask_last` text-to-box clip entries per frame; overflow increments `Stage.dropped`.
 pub const STAGE_MAX_MASKS: u64 = 64
+/// Maximum semantic tag spans declared per frame (`Stage.tag_begin`); overflow increments `Stage.dropped`.
+pub const STAGE_MAX_TAGS: u64 = 128
+/// Maximum atomic multi-triangle group spans recorded per frame (`Stage.tri_groups`); overflow increments `Stage.dropped`.
+pub const STAGE_MAX_TRI_GROUPS: u64 = 1024
+
+/// Named semantic group span over slab nodes `[node_lo, node_hi)`, stage triangles
+/// `[tri_lo, tri_hi)`, and shader stamps `[shader_lo, shader_hi)` emitted as `views` in `--dump-layout --json`.
+pub struct SemanticTag {
+    pub name: str
+    pub node_lo: u64
+    pub node_hi: u64
+    pub tri_lo: u64 = 0
+    pub tri_hi: u64 = 0
+    pub shader_lo: u64 = 0
+    pub shader_hi: u64 = 0
+    /// Enclosing `Stage.semantic_tags` index when declared inside another open `tag_begin`, or `.None` at top level.
+    pub parent_index: Option<u64> = .None
+}
+
+/// Atomic triangle span `[lo, hi)` within `Stage.tris` emitted by one fill call (`fill_polygon`,
+/// `fill_quad_gradient`, `fill_shape`, etc.), used by `--dump-layout --json` for `curved_count`
+/// and `geometry_buckets`.
+@derive(Copy)
+pub struct TriSpan {
+    pub lo: u32
+    pub hi: u32
+}
 
 /// One visible `DisplayLine` draw recorded for CPU `verify` (viewport bounds and WCAG contrast).
 /// `rect` starts in authored stage points and is projected through `CameraPose` in `eval_scene_frame_finish`.
@@ -111,6 +138,12 @@ pub struct Stage {
     pub bleeds: Vec<Bleed>
     /// True between `bleed_begin` and `bleed_end`.
     pub bleed_open: bool
+    /// Semantic group spans declared this frame (`Stage.tag_begin` / `Stage.tag_end`).
+    pub semantic_tags: Vec<SemanticTag>
+    /// Open nested semantic tag indices pushed by `tag_begin` and closed by `tag_end`.
+    priv tag_stack: Vec<u64>
+    /// Atomic triangle-group spans within `tris` for `--dump-layout` curve/bucket accounting.
+    pub tri_groups: Vec<TriSpan>
     pub particle_queue: ParticleQueue
     pub puppets: PuppetQueue
 }
@@ -162,6 +195,9 @@ pub fn Stage.for_spec(move tl: CompiledTimeline, spec: CanvasSpec) -> Stage {
         cinema: bloodshot.gpu.CinemaGrade.none()
         bleeds: Vec.with_capacity(BLEED_MAX)
         bleed_open: false
+        semantic_tags: Vec.with_capacity(STAGE_MAX_TAGS)
+        tag_stack: Vec.with_capacity(16)
+        tri_groups: Vec.with_capacity(STAGE_MAX_TRI_GROUPS)
         particle_queue: ParticleQueue.new()
         puppets: PuppetQueue { solved: std.buf.new<RigPoint>() }
     }
@@ -210,6 +246,9 @@ pub fn Stage.begin(mut st: Stage) {
     st.cinema = bloodshot.gpu.CinemaGrade.none()
     st.bleeds.clear()
     st.bleed_open = false
+    st.semantic_tags.clear()
+    st.tag_stack.clear()
+    st.tri_groups.clear()
     st.particle_queue.clear()
     st.puppets.clear()
 }
@@ -477,14 +516,17 @@ pub fn Stage.fill_quad_gradient(
     let p1 = corners[1]
     let p2 = corners[2]
     let p3 = corners[3]
+    let lo = st.tris.len()
     st.tri(ui.engine.tri_inst(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, colors[0], colors[1], colors[2], a, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
     st.tri(ui.engine.tri_inst(p0.x, p0.y, p2.x, p2.y, p3.x, p3.y, colors[0], colors[2], colors[3], a, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB))
+    st.record_tri_group(lo, st.tris.len())
 }
 
 /// Fills a convex polygon (`pts.len >= 3`) with a solid linear-P3 color via a seam-free triangle fan.
 pub fn Stage.fill_polygon(mut st: Stage, pts: [ui.canvas.Pt], ink: ui.Color, alpha: f32) {
     let a = ui.clamp01(alpha)
     if pts.len < 3 || a <= 0.001 { return }
+    let lo = st.tris.len()
     let p0 = pts[0]
     let last = pts.len - 2
     for i in 1..pts.len - 1 {
@@ -495,6 +537,70 @@ pub fn Stage.fill_polygon(mut st: Stage, pts: [ui.canvas.Pt], ink: ui.Color, alp
         if i < last { flags = flags | ui.engine.TRI_SHARP_CA }
         st.tri(ui.engine.tri_solid(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, ink, a, ui.engine.NO_CLIP, flags))
     }
+    st.record_tri_group(lo, st.tris.len())
+}
+
+/// Records an atomic triangle span `[lo, hi)` within `Stage.tris` for `--dump-layout` telemetry.
+/// Overflow past `STAGE_MAX_TRI_GROUPS` increments `Stage.dropped` and allocates nothing on warm frames.
+pub fn Stage.record_tri_group(mut st: Stage, lo: u64, hi: u64) {
+    if hi <= lo { return }
+    if st.tri_groups.len() >= STAGE_MAX_TRI_GROUPS {
+        st.dropped += 1
+        return
+    }
+    st.tri_groups.push(TriSpan { lo: lo.to_u32(), hi: hi.to_u32() })
+}
+
+/// Sentinel pushed onto `Stage.tag_stack` when `tag_begin` is skipped (empty name or cap overflow)
+/// so its matching `tag_end` closes nothing instead of corrupting an enclosing parent tag.
+priv const TAG_STACK_SKIP: u64 = std.u64.MAX
+
+/// Opens a named semantic group (`actor:poland`, `eye:poland`, `caption:0`, `prop:card`, `hud:bar`, etc.)
+/// covering all UI nodes, stage triangles, and shader stamps declared until the matching `Stage.tag_end`.
+pub fn Stage.tag_begin(mut st: Stage, v: ui.View<PreviewMsg>, name: str) {
+    if name.len == 0 {
+        st.tag_stack.push(TAG_STACK_SKIP)
+        return
+    }
+    if st.semantic_tags.len() >= STAGE_MAX_TAGS {
+        st.dropped += 1
+        st.tag_stack.push(TAG_STACK_SKIP)
+        return
+    }
+    let parent_index: Option<u64> = .None
+    let k = st.tag_stack.len()
+    while k > 0 {
+        k -= 1
+        let cand = st.tag_stack[k]
+        if cand != TAG_STACK_SKIP && cand < st.semantic_tags.len() {
+            parent_index = .Some(cand)
+            break
+        }
+    }
+    let lo = v.decl.id.len()
+    let tri_lo = st.tris.len()
+    let shader_lo = st.shaders.len()
+    let idx = st.semantic_tags.len()
+    st.semantic_tags.push(SemanticTag {
+        name: name.clone(),
+        node_lo: lo,
+        node_hi: lo,
+        tri_lo,
+        tri_hi: tri_lo,
+        shader_lo,
+        shader_hi: shader_lo,
+        parent_index,
+    })
+    st.tag_stack.push(idx)
+}
+
+/// Closes the most recently opened `Stage.tag_begin` span.
+pub fn Stage.tag_end(mut st: Stage, v: ui.View<PreviewMsg>) {
+    let idx = try { st.tag_stack.pop()? } catch { std.NotFound { .. } => return }
+    if idx == TAG_STACK_SKIP || idx >= st.semantic_tags.len() { return }
+    st.semantic_tags[idx].node_hi = v.decl.id.len()
+    st.semantic_tags[idx].tri_hi = st.tris.len()
+    st.semantic_tags[idx].shader_hi = st.shaders.len()
 }
 
 /// `ui.Id` bits of the node declared last in `v` (0 if none yet).

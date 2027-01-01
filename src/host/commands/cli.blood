@@ -474,7 +474,7 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
             return 0u8
         }
 
-        if opts_cli.dump_layout is .Some(dl_raw) && dl_raw.len > 0 {
+        if opts_cli.dump_layout is .Some(dl_raw) {
             let total = total_frames_for(scene.duration_ns, spec.fps)
             let req = parse_layout_times(dl_raw, spec.fps, total)?
             let text = scene_dump_text(scene.fonts.view_of())

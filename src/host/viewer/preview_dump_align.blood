@@ -8,6 +8,7 @@ priv const SOURCE_CLIP_BASE: f32 = 1048576.0
 
 @derive(Copy)
 priv struct LayoutSource {
+    priv node: Option<u64> = .None
     priv id_bits: Option<u64> = .None
     priv layer: Option<u64> = .None
 }
@@ -15,6 +16,7 @@ priv struct LayoutSource {
 priv struct LayoutSources {
     priv runs: Vec<LayoutSource>
     priv quads: Vec<LayoutSource>
+    priv slab_tri_nodes: Vec<u64>
 }
 
 priv fn same_rect4(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
@@ -75,7 +77,33 @@ priv fn source_clip_matches(
 priv fn resolve_layout_source(node: Option<u64>, shown: ui.engine.Shown, layers: [bloodshot.gpu.LayerInst]) -> LayoutSource {
     let .Some(i) = node else { return LayoutSource {} }
     let id_bits: Option<u64> = if shown.id[i].is_none() { .None } else { .Some(shown.id[i].bits) }
-    LayoutSource { id_bits, layer: bloodshot.gpu.layer_of_node(layers, i) }
+    LayoutSource { node: .Some(i), id_bits, layer: bloodshot.gpu.layer_of_node(layers, i) }
+}
+
+priv fn collect_slab_tri_nodes(shown: ui.engine.Shown, slab_tris: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(slab_tris)
+    if slab_tris == 0 { return out }
+    let ov: Vec<u64> = []
+    for k in 0..shown.tris.len() {
+        let node = if k < shown.tri_nodes.len() { shown.tri_nodes[k].to_u64() } else { std.u64.MAX }
+        if node >= shown.presented.len() { continue }
+        let raw = shown.tris[k]
+        let cix = std.simd.u32x4.to_array(raw.meta)[0]
+        let ix = cix.to_u64()
+        if !(cix == ui.engine.NO_CLIP || ix < ui.engine.MAX_CLIPS) { continue }
+        let tclip = if cix != ui.engine.NO_CLIP && ix < shown.clips.len() {
+            ui.engine.safe_clip(shown.clips[ix])
+        } else if node < shown.clip.len() {
+            ui.engine.safe_clip(shown.clip[node])
+        } else {
+            ui.engine.empty_clip()
+        }
+        let at = shown.presented[node]
+        if !ui.canvas.tri_in_clip(raw, at.x, at.y, tclip) { continue }
+        if ui.canvas.tri_is_overlay(raw) { ov.push(node) } else { out.push(node) }
+    }
+    for k in 0..ov.len() { out.push(ov[k]) }
+    out
 }
 
 /// Recovers each emitted UI run and quad's slab row (`id` and owning `layer`) by re-encoding with
@@ -87,6 +115,7 @@ priv fn layout_sources(mut h: EvalHarness, t_ns: u64, theme: ui.tokens.Theme) ->
     let ref_fb = bloodshot.gpu.frame_buffers()
     ref_fb.ensure_for(h.slab.v.decl, h.slab.shown)
     ui.engine.encode_gpu(h.slab.v.decl, h.slab.shown, theme, mut ref_fb)
+    let slab_tri_nodes = collect_slab_tri_nodes(h.slab.shown, ref_fb.tris.len())
 
     let orig_clips: Vec<ui.Rect> = Vec.with_capacity(h.slab.shown.clip.len())
     let orig_self_clip: Vec<bool> = Vec.with_capacity(h.slab.shown.style.len())
@@ -136,7 +165,7 @@ priv fn layout_sources(mut h: EvalHarness, t_ns: u64, theme: ui.tokens.Theme) ->
         }
         quads.push(found)
     }
-    LayoutSources { runs, quads }
+    LayoutSources { runs, quads, slab_tri_nodes }
 }
 
 priv fn resolve_box_source(i: u64, sources: LayoutSources, stage: Stage) -> LayoutSource {

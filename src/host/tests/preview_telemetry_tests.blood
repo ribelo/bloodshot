@@ -1,0 +1,602 @@
+/// Hermetic unit tests for `--dump-layout --json` M1c telemetry: order-sensitive 16-char FNV-1a
+/// `draw_hash`, nested `parent_index`, `curved_count`, `geometry_buckets`, and 8x5 `grid_mask`.
+namespace bloodshot
+
+priv fn is_hex16_lower(s: str) -> bool {
+    if s.len != 16 { return false }
+    for i in 0..16 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_draw_hash(js: str) -> str fails { std.json.Bad, NotFound } {
+    let doc = std.json.Value.parse_bytes(std.bytes.of_str(js))?
+    let .Some(v) = doc.get_view("draw_hash") else { fail NotFound {} }
+    let .Some(s) = v.as_str() else { fail NotFound {} }
+    s.clone()
+}
+
+priv fn regular_ngon(cx: f32, cy: f32, r: f32, n: u64) -> Vec<ui.canvas.Pt> {
+    let pts: Vec<ui.canvas.Pt> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = std.f32.TAU * i.to_f32() / n.to_f32()
+        pts.push(ui.canvas.Pt.new(cx + r * std.f32.cos(ang), cy + r * std.f32.sin(ang)))
+    }
+    pts
+}
+
+@derive(Copy)
+priv struct PermuteDrawRig {
+    mode: u32
+    swap: bool
+}
+
+impl Painter for PermuteDrawRig {
+    fn draw(r: PermuteDrawRig, s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let red = ui.Color.srgb(220u8, 48u8, 60u8, 1.0)
+        let blue = ui.Color.srgb(48u8, 120u8, 220u8, 1.0)
+        let dx = if s.t_ns >= ms(500) { 60.0 } else { 0.0 }
+
+        if r.mode == 0u32 {
+            // Mode 0: two distinct slab boxes.
+            let ra = ui.Rect.new(40.0 + dx, 40.0, 120.0, 80.0)
+            let rb = ui.Rect.new(200.0 + dx, 80.0, 140.0, 60.0)
+            if !r.swap {
+                let _ = draw_panel(mut v, "a", ra, PanelSpec { fill: red })
+                let _ = draw_panel(mut v, "b", rb, PanelSpec { fill: blue })
+            } else {
+                let _ = draw_panel(mut v, "b", rb, PanelSpec { fill: blue })
+                let _ = draw_panel(mut v, "a", ra, PanelSpec { fill: red })
+            }
+        } else if r.mode == 1u32 {
+            // Mode 1: two distinct text runs.
+            if !r.swap {
+                draw_text(mut v, mut stage, "ta", "Alpha", TextSpec { x: 40.0 + dx, y: 40.0, size_pt: 20.0, ink: red })
+                draw_text(mut v, mut stage, "tb", "Beta", TextSpec { x: 40.0 + dx, y: 90.0, size_pt: 20.0, ink: blue })
+            } else {
+                draw_text(mut v, mut stage, "tb", "Beta", TextSpec { x: 40.0 + dx, y: 90.0, size_pt: 20.0, ink: blue })
+                draw_text(mut v, mut stage, "ta", "Alpha", TextSpec { x: 40.0 + dx, y: 40.0, size_pt: 20.0, ink: red })
+            }
+        } else if r.mode == 2u32 {
+            // Mode 2: two distinct Stage.fill_polygon draws with ZERO SemanticTags.
+            let pa: [ui.canvas.Pt; 4] = [
+                ui.canvas.Pt.new(40.0 + dx, 40.0), ui.canvas.Pt.new(140.0 + dx, 40.0),
+                ui.canvas.Pt.new(140.0 + dx, 120.0), ui.canvas.Pt.new(40.0 + dx, 120.0),
+            ]
+            let pb: [ui.canvas.Pt; 4] = [
+                ui.canvas.Pt.new(200.0 + dx, 60.0), ui.canvas.Pt.new(320.0 + dx, 60.0),
+                ui.canvas.Pt.new(320.0 + dx, 150.0), ui.canvas.Pt.new(200.0 + dx, 150.0),
+            ]
+            if !r.swap {
+                stage.fill_polygon(pa, red, 1.0)
+                stage.fill_polygon(pb, blue, 1.0)
+            } else {
+                stage.fill_polygon(pb, blue, 1.0)
+                stage.fill_polygon(pa, red, 1.0)
+            }
+        } else {
+            // Mode 3: two distinct Stage.surface shader stamps with ZERO SemanticTags.
+            let sa = ui.Rect.new(40.0 + dx, 40.0, 180.0, 100.0)
+            let sb = ui.Rect.new(260.0 + dx, 120.0, 220.0, 120.0)
+            if !r.swap {
+                stage.surface(sa, bloodshot.gpu.Surface.glass(12.0), 1.0)
+                stage.surface(sb, bloodshot.gpu.Surface.sculpted(20.0), 0.9)
+            } else {
+                stage.surface(sb, bloodshot.gpu.Surface.sculpted(20.0), 0.9)
+                stage.surface(sa, bloodshot.gpu.Surface.glass(12.0), 1.0)
+            }
+        }
+        v.end(move root)
+    }
+}
+
+test "bloodshot.preview: draw_hash is deterministic forward/reverse and sensitive to draw-order permutation" {
+    let spec = CanvasSpec.hd1080p60()
+    let dur = ms(1000)
+    let tl = CompiledTimeline.empty(dur)
+
+    for mode in 0u32..4u32 {
+        let s_orig = Scene {
+            title: "Permute", spec, duration_ns: dur, tl: tl.clone(),
+            rig: PermuteDrawRig { mode, swap: false }, audio: [], auto_glide: false,
+        }
+        let s_swap = Scene {
+            title: "Permute", spec, duration_ns: dur, tl: tl.clone(),
+            rig: PermuteDrawRig { mode, swap: true }, audio: [], auto_glide: false,
+        }
+        let h0_a = parse_draw_hash(dump_layout_json(s_orig, spec, ms(0), SfText {}))?
+        let h0_b = parse_draw_hash(dump_layout_json(s_orig, spec, ms(0), SfText {}))?
+        let h0_swap = parse_draw_hash(dump_layout_json(s_swap, spec, ms(0), SfText {}))?
+        assert is_hex16_lower(h0_a) && is_hex16_lower(h0_swap)
+        assert h0_a == h0_b
+        assert h0_a != h0_swap
+
+        // Forward [0, 500ms] vs reverse [500ms, 0] evaluation yields identical per-frame hashes.
+        let fwd_doc = std.json.Value.parse_bytes(std.bytes.of_str(dump_layout_many_json(s_orig, spec, [ms(0), ms(500)], SfText {})))?
+        let rev_doc = std.json.Value.parse_bytes(std.bytes.of_str(dump_layout_many_json(s_orig, spec, [ms(500), ms(0)], SfText {})))?
+        let ff = fwd_doc.get("frames")?
+        let rf = rev_doc.get("frames")?
+        let .Some(f0h) = ff.at(0)?.get("draw_hash")?.as_str() else { assert false; return }
+        let .Some(f1h) = ff.at(1)?.get("draw_hash")?.as_str() else { assert false; return }
+        let .Some(r0h) = rf.at(0)?.get("draw_hash")?.as_str() else { assert false; return }
+        let .Some(r1h) = rf.at(1)?.get("draw_hash")?.as_str() else { assert false; return }
+        assert f0h == h0_a && f0h == r1h && f1h == r0h && f0h != f1h
+    }
+}
+
+@derive(Copy)
+priv struct ViewTelemetryRig {}
+
+impl Painter for ViewTelemetryRig {
+    fn draw(_r: ViewTelemetryRig, _s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let gray = ui.Color.srgb(90u8, 96u8, 108u8, 1.0)
+        let red = ui.Color.srgb(220u8, 42u8, 54u8, 1.0)
+        let white = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+        let cyan = ui.Color.srgb(60u8, 195u8, 220u8, 1.0)
+
+        // 0: top-level nested actor:mirek -> 1: eye:mirek (across empty skipped tag) -> 2: prop:pupil.
+        stage.tag_begin(v, "actor:mirek")
+        let _ = draw_panel(mut v, "body", ui.Rect.new(120.0, 108.0, 240.0, 216.0), PanelSpec { radius: 18.0, fill: red })
+        stage.tag_begin(v, "")
+        stage.tag_begin(v, "eye:mirek")
+        let _ = draw_panel(mut v, "eye", ui.Rect.new(160.0, 140.0, 40.0, 32.0), PanelSpec { radius: 12.0, fill: white })
+        stage.tag_begin(v, "prop:pupil")
+        let _ = draw_panel(mut v, "pupil", ui.Rect.new(172.0, 150.0, 12.0, 12.0), PanelSpec { radius: 6.0, fill: gray })
+        stage.tag_end(v)
+        stage.tag_end(v)
+        stage.tag_end(v)
+        stage.tag_end(v)
+
+        // 3 & 4: empty sibling tags at top level must both report parent_index == null.
+        stage.tag_begin(v, "hud:empty_a")
+        stage.tag_end(v)
+        stage.tag_begin(v, "hud:empty_b")
+        stage.tag_end(v)
+
+        // 5: repeated identical flat blank panels (5 boxes at different positions -> 1 bucket, 0 curves).
+        stage.tag_begin(v, "prop:blank_panels")
+        for i in 0..5 {
+            let x = 20.0 + i.to_f32() * 140.0
+            let _ = draw_panel(mut v, "bp_$i", ui.Rect.new(x, 360.0, 120.0, 80.0), PanelSpec { fill: gray })
+        }
+        stage.tag_end(v)
+
+        // 6: two identical 4-vertex flat quads -> 4 tris total, STILL 0 curves and 1 bucket.
+        stage.tag_begin(v, "prop:flat_quads")
+        let q1: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(20.0, 20.0), ui.canvas.Pt.new(100.0, 20.0),
+            ui.canvas.Pt.new(100.0, 80.0), ui.canvas.Pt.new(20.0, 80.0),
+        ]
+        let q2: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(140.0, 20.0), ui.canvas.Pt.new(220.0, 20.0),
+            ui.canvas.Pt.new(220.0, 80.0), ui.canvas.Pt.new(140.0, 80.0),
+        ]
+        stage.fill_polygon(q1, red, 1.0)
+        stage.fill_polygon(q2, red, 1.0)
+        stage.tag_end(v)
+
+        // 7: curved & varied shapes (1 rounded box + 1 flat box + 16-gon circle + 20-gon disc + rounded Surface).
+        stage.tag_begin(v, "prop:varied_curved")
+        let _ = draw_panel(mut v, "v_rbox", ui.Rect.new(400.0, 20.0, 120.0, 70.0), PanelSpec { radius: 14.0, fill: cyan })
+        let _ = draw_panel(mut v, "v_fbox", ui.Rect.new(540.0, 20.0, 180.0, 50.0), PanelSpec { fill: gray })
+        let circ = regular_ngon(620.0, 200.0, 48.0, 16)
+        stage.fill_polygon(circ.view_of(), red, 1.0)
+        let disc = regular_ngon(760.0, 200.0, 36.0, 20)
+        stage.fill_polygon(disc.view_of(), white, 1.0)
+        stage.surface(ui.Rect.new(720.0, 340.0, 200.0, 120.0), bloodshot.gpu.Surface.glass(16.0), 1.0)
+        stage.tag_end(v)
+
+        v.end(move root)
+    }
+}
+
+test "bloodshot.preview: views emit parent_index, curved_count, and geometry_buckets accurately" {
+    let spec = CanvasSpec.hd1080p60()
+    let dur = ms(200)
+    let scene = Scene {
+        title: "View Telemetry", spec, duration_ns: dur, tl: CompiledTimeline.empty(dur),
+        rig: ViewTelemetryRig {}, audio: [], auto_glide: false,
+    }
+    let js = dump_layout_json(scene, spec, 0, SfText {})
+    let doc = std.json.Value.parse_bytes(std.bytes.of_str(js))?
+    let views = doc.get("views")?
+    assert views.len() == 8
+
+    // 0: actor:mirek (top-level -> parent_index null)
+    let v0 = views.at(0)?
+    assert v0.get("name")?.as_str() == .Some("actor:mirek")
+    assert v0.get("parent_index")?.is_null()
+
+    // 1: eye:mirek (inside actor:mirek -> parent_index == 0, despite empty tag in between)
+    let v1 = views.at(1)?
+    assert v1.get("name")?.as_str() == .Some("eye:mirek")
+    assert v1.get("parent_index")?.as_u64() == .Some(0)
+
+    // 2: prop:pupil (inside eye:mirek -> parent_index == 1, innermost enclosing)
+    let v2 = views.at(2)?
+    assert v2.get("name")?.as_str() == .Some("prop:pupil")
+    assert v2.get("parent_index")?.as_u64() == .Some(1)
+
+    // 3 & 4: empty siblings -> both parent_index null
+    assert views.at(3)?.get("parent_index")?.is_null()
+    assert views.at(4)?.get("parent_index")?.is_null()
+
+    // 5: 5 repeated identical flat blank panels -> curved_count == 0, geometry_buckets == 1
+    let v5 = views.at(5)?
+    assert v5.get("name")?.as_str() == .Some("prop:blank_panels")
+    assert v5.get("box_count")?.as_u64() == .Some(5)
+    assert v5.get("curved_count")?.as_u64() == .Some(0)
+    assert v5.get("geometry_buckets")?.as_u64() == .Some(1)
+
+    // 6: 2 identical 4-vertex flat quads -> tri_count == 4, curved_count == 0, geometry_buckets == 1
+    let v6 = views.at(6)?
+    assert v6.get("name")?.as_str() == .Some("prop:flat_quads")
+    assert v6.get("tri_count")?.as_u64() == .Some(4)
+    assert v6.get("curved_count")?.as_u64() == .Some(0)
+    assert v6.get("geometry_buckets")?.as_u64() == .Some(1)
+
+    // 7: curved & varied shapes -> curved_count == 4 (rounded box + 16-gon + ellipse + rounded surface),
+    // geometry_buckets == 5 (all 5 distinct shapes).
+    let v7 = views.at(7)?
+    assert v7.get("name")?.as_str() == .Some("prop:varied_curved")
+    assert v7.get("curved_count")?.as_u64() == .Some(4)
+    assert v7.get("geometry_buckets")?.as_u64() == .Some(5)
+}
+
+@derive(Copy)
+priv struct GridMaskRig {}
+
+impl Painter for GridMaskRig {
+    fn draw(_r: GridMaskRig, _s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let ink = ui.Color.srgb(220u8, 220u8, 225u8, 1.0)
+        // Logical 1080p@2x viewport is 960x540 -> cell_w = 120, cell_h = 108.
+        // 0: exact cell (row=0, col=0) -> bit 0.
+        stage.tag_begin(v, "grid:r0c0")
+        let _ = draw_panel(mut v, "g0", ui.Rect.new(0.0, 0.0, 120.0, 108.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+
+        // 1: exact cell (row=0, col=1) -> bit 1.
+        stage.tag_begin(v, "grid:r0c1")
+        let _ = draw_panel(mut v, "g1", ui.Rect.new(120.0, 0.0, 120.0, 108.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+
+        // 2: bottom-right corner cell (row=4, col=7) -> bit 39.
+        stage.tag_begin(v, "grid:r4c7")
+        let _ = draw_panel(mut v, "g2", ui.Rect.new(840.0, 432.0, 120.0, 108.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+
+        // 3: 2x2 block spanning rows 1..2, cols 2..3 -> bits 10, 11, 18, 19.
+        stage.tag_begin(v, "grid:block2x2")
+        let _ = draw_panel(mut v, "g3", ui.Rect.new(240.0, 108.0, 240.0, 216.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+
+        // 4: full viewport -> all 40 bits set.
+        stage.tag_begin(v, "grid:full")
+        let _ = draw_panel(mut v, "g4", ui.Rect.new(0.0, 0.0, 960.0, 540.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+
+        // 5: completely off-viewport (both negative tri coords and past-right/bottom box) -> grid_mask == 0.
+        stage.tag_begin(v, "grid:offscreen")
+        let off_poly: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(-240.0, -200.0), ui.canvas.Pt.new(-140.0, -200.0),
+            ui.canvas.Pt.new(-140.0, -120.0), ui.canvas.Pt.new(-240.0, -120.0),
+        ]
+        stage.fill_polygon(off_poly, ink, 1.0)
+        let _ = draw_panel(mut v, "g5", ui.Rect.new(1200.0, 700.0, 100.0, 80.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+
+        // 6: faded-out invisible layer -> skipped from view counts, bounds, and grid_mask.
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().faded(0.0))
+        stage.tag_begin(v, "grid:hidden_layer")
+        let _ = draw_panel(mut v, "g6", ui.Rect.new(0.0, 0.0, 960.0, 540.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+        stage.layer_end(v)
+
+        // 7: translated layer shifts (0,0,120,108) by (+120,+108) -> exact cell (row=1, col=1) = bit 9.
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().moved(120.0, 108.0))
+        stage.tag_begin(v, "grid:moved_layer")
+        let _ = draw_panel(mut v, "g7", ui.Rect.new(0.0, 0.0, 120.0, 108.0), PanelSpec { fill: ink })
+        stage.tag_end(v)
+        stage.layer_end(v)
+
+        v.end(move root)
+    }
+}
+
+test "bloodshot.preview: 8x5 grid_mask tracks exact viewport cell intersections and skips offscreen/hidden layers" {
+    let spec = CanvasSpec.hd1080p60()
+    let dur = ms(200)
+    let scene = Scene {
+        title: "Grid Mask", spec, duration_ns: dur, tl: CompiledTimeline.empty(dur),
+        rig: GridMaskRig {}, audio: [], auto_glide: false,
+    }
+    let js = dump_layout_json(scene, spec, 0, SfText {})
+    let doc = std.json.Value.parse_bytes(std.bytes.of_str(js))?
+    let views = doc.get("views")?
+    assert views.len() == 8
+
+    assert views.at(0)?.get("grid_mask")?.as_u64() == .Some(1u64)
+    assert views.at(1)?.get("grid_mask")?.as_u64() == .Some(1u64 << 1u64)
+    assert views.at(2)?.get("grid_mask")?.as_u64() == .Some(1u64 << 39u64)
+    let want_2x2 = (1u64 << 10u64) | (1u64 << 11u64) | (1u64 << 18u64) | (1u64 << 19u64)
+    assert views.at(3)?.get("grid_mask")?.as_u64() == .Some(want_2x2)
+    assert views.at(4)?.get("grid_mask")?.as_u64() == .Some((1u64 << 40u64) - 1u64)
+    assert views.at(5)?.get("grid_mask")?.as_u64() == .Some(0u64)
+    assert views.at(6)?.get("grid_mask")?.as_u64() == .Some(0u64)
+    assert views.at(6)?.get("box_count")?.as_u64() == .Some(0u64)
+    assert views.at(6)?.get("bounds")?.is_null()
+    assert views.at(7)?.get("grid_mask")?.as_u64() == .Some(1u64 << 9u64)
+}
+
+@derive(Copy)
+priv struct DisjointSharpTrisRig {}
+
+impl Painter for DisjointSharpTrisRig {
+    fn draw(_r: DisjointSharpTrisRig, _s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let red = ui.Color.srgb(220u8, 42u8, 54u8, 1.0)
+        let blue = ui.Color.srgb(42u8, 110u8, 220u8, 1.0)
+        let edges = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+
+        // 0: two disjoint 2-tri flat quads emitted via raw Stage.tri with all sharp flags set
+        // (mirrors project_gradient.blood). Must NOT chain into a >2-tri curved span or merge buckets.
+        stage.tag_begin(v, "prop:disjoint_sharp")
+        stage.tri(ui.engine.tri_solid(10.0, 10.0, 90.0, 70.0, 90.0, 10.0, red, 1.0, ui.engine.NO_CLIP, edges))
+        stage.tri(ui.engine.tri_solid(10.0, 10.0, 90.0, 70.0, 10.0, 70.0, red, 1.0, ui.engine.NO_CLIP, edges))
+        stage.tri(ui.engine.tri_solid(200.0, 10.0, 340.0, 110.0, 340.0, 10.0, blue, 1.0, ui.engine.NO_CLIP, edges))
+        stage.tri(ui.engine.tri_solid(200.0, 10.0, 340.0, 110.0, 200.0, 110.0, blue, 1.0, ui.engine.NO_CLIP, edges))
+        stage.tag_end(v)
+
+        // 1: raw Stage.tri 4-tri fan sharing apex and spoke edge -> genuinely chains into 1 curved span.
+        stage.tag_begin(v, "prop:raw_fan")
+        let pts = regular_ngon(500.0, 200.0, 50.0, 6)
+        for i in 1..5 {
+            stage.tri(ui.engine.tri_solid(
+                pts[0].x, pts[0].y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y,
+                red, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA,
+            ))
+        }
+        stage.tag_end(v)
+
+        // 2: clipped box whose unclipped rect spans cols 0..3 but clip restricts it to col 1 ([120, 240] x [0, 108]).
+        stage.tag_begin(v, "prop:clipped_grid")
+        let cp = place(mut v, "cg_p", 120.0, 0.0, 120.0, 108.0)
+        let cg = v.open_stack("cg_c", ui.Box {
+            style: v.style(ui.Style { clip_children: true })
+            w: ui.Sizing.Fixed { pt: 120.0 }
+            h: ui.Sizing.Fixed { pt: 108.0 }
+        })
+        let wide = v.open_stack("cg_w", ui.Box {
+            style: v.style(ui.Style { bg: .Some(red) })
+            w: ui.Sizing.Fixed { pt: 360.0 }
+            h: ui.Sizing.Fixed { pt: 108.0 }
+        })
+        v.end(move wide)
+        v.end(move cg)
+        v.end(move cp)
+        stage.tag_end(v)
+
+        // 3: two same-size/same-fill panels differing ONLY in border width -> 2 distinct geometry_buckets.
+        stage.tag_begin(v, "prop:border_diff")
+        let _ = draw_panel(mut v, "bd0", ui.Rect.new(40.0, 300.0, 120.0, 80.0), PanelSpec { fill: red, border: blue, border_w: 1.0 })
+        let _ = draw_panel(mut v, "bd1", ui.Rect.new(200.0, 300.0, 120.0, 80.0), PanelSpec { fill: red, border: blue, border_w: 4.0 })
+        stage.tag_end(v)
+
+        v.end(move root)
+    }
+}
+
+test "bloodshot.preview: disjoint sharp tris do not inflate curved_count, border_w splits buckets, clipped grid_mask uses visible rect" {
+    let spec = CanvasSpec.hd1080p60()
+    let dur = ms(200)
+    let scene = Scene {
+        title: "Disjoint Sharp Tris", spec, duration_ns: dur, tl: CompiledTimeline.empty(dur),
+        rig: DisjointSharpTrisRig {}, audio: [], auto_glide: false,
+    }
+    let js = dump_layout_json(scene, spec, 0, SfText {})
+    let doc = std.json.Value.parse_bytes(std.bytes.of_str(js))?
+    let views = doc.get("views")?
+    assert views.len() == 4
+
+    let v0 = views.at(0)?
+    assert v0.get("tri_count")?.as_u64() == .Some(4)
+    assert v0.get("curved_count")?.as_u64() == .Some(0)
+    assert v0.get("geometry_buckets")?.as_u64() == .Some(2)
+
+    let v1 = views.at(1)?
+    assert v1.get("tri_count")?.as_u64() == .Some(4)
+    assert v1.get("curved_count")?.as_u64() == .Some(1)
+    assert v1.get("geometry_buckets")?.as_u64() == .Some(1)
+
+    let v2 = views.at(2)?
+    assert v2.get("grid_mask")?.as_u64() == .Some(1u64 << 1u64)
+
+    let v3 = views.at(3)?
+    assert v3.get("box_count")?.as_u64() == .Some(2)
+    assert v3.get("geometry_buckets")?.as_u64() == .Some(2)
+}
+
+@derive(Copy)
+priv struct HashSensitivityRig {
+    rotate_deg: f32 = 0.0
+    blur_px: f32 = 0.0
+    screen_blend: bool = false
+    with_fx: bool = false
+    border_w: f32 = 1.0
+    loose: f32 = 0.0
+    clip_radius: f32 = 0.0
+    slab_tri_mode: u32 = 0u32
+}
+
+impl Painter for HashSensitivityRig {
+    fn draw(r: HashSensitivityRig, _s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let red = ui.Color.srgb(220u8, 42u8, 54u8, 1.0)
+        let white = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+
+        // Centered square inside a pre-comp layer: +10 deg and -10 deg have identical AABBs.
+        let xf = bloodshot.gpu.LayerTransform.about(200.0, 200.0).rotated(r.rotate_deg).blurred(r.blur_px)
+        let xf2 = if r.screen_blend { xf.blended(bloodshot.gpu.LayerBlend.Screen) } else { xf }
+        stage.layer_begin(v, xf2)
+        if r.with_fx { stage.layer_effect(bloodshot.gpu.LayerEffect.invert()) }
+        let _ = draw_panel(mut v, "sq", ui.Rect.new(150.0, 150.0, 100.0, 100.0), PanelSpec { fill: red, border: white, border_w: r.border_w })
+        stage.layer_end(v)
+
+        // Rounded clip container around a text run (tests ClipRect.radii and TextRun.loose).
+        let cp = place(mut v, "cp", 400.0, 100.0, 200.0, 60.0)
+        let cg = v.open_stack("cg", ui.Box {
+            style: v.style(ui.Style { clip_children: true, radius: r.clip_radius })
+            w: ui.Sizing.Fixed { pt: 200.0 }
+            h: ui.Sizing.Fixed { pt: 60.0 }
+        })
+        let ts = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_REGULAR), color: .Some(white) })
+        v.text_box("t_lbl", "Sensitivity", ui.Sizing.Fixed { pt: 160.0 }, ui.Sizing.Fixed { pt: 24.0 }, ts)
+        if r.loose > 0.0 { stage.glide_last_at(v, r.loose) }
+        v.end(move cg)
+        v.end(move cp)
+
+        // Slab-emitted triangle inside a pre-comp layer:
+        // mode 0 = none, 1 = hidden layer (opacity 0), 2 = visible (+15 deg), 3 = visible (-15 deg).
+        if r.slab_tri_mode != 0u32 {
+            let sxf = if r.slab_tri_mode == 1u32 {
+                bloodshot.gpu.LayerTransform.identity().faded(0.0)
+            } else if r.slab_tri_mode == 2u32 {
+                bloodshot.gpu.LayerTransform.about(650.0, 300.0).rotated(15.0)
+            } else {
+                bloodshot.gpu.LayerTransform.about(650.0, 300.0).rotated(-15.0)
+            }
+            stage.layer_begin(v, sxf)
+            let sp = place(mut v, "st_p", 600.0, 250.0, 100.0, 100.0)
+            let sb = v.open_stack("st_b", ui.Box { w: ui.Sizing.Fixed { pt: 100.0 }, h: ui.Sizing.Fixed { pt: 100.0 } })
+            v.tri(ui.engine.tri_solid(0.0, 0.0, 100.0, 0.0, 50.0, 100.0, red, 1.0, ui.engine.NO_CLIP, 0u32))
+            v.end(move sb)
+            v.end(move sp)
+            stage.layer_end(v)
+        }
+
+        v.end(move root)
+    }
+}
+
+priv fn hash_for_rig(rig: HashSensitivityRig) -> str fails { std.json.Bad, NotFound } {
+    let spec = CanvasSpec.hd1080p60()
+    let dur = ms(200)
+    let scene = Scene {
+        title: "Hash Sens", spec, duration_ns: dur, tl: CompiledTimeline.empty(dur),
+        rig, audio: [], auto_glide: false,
+    }
+    parse_draw_hash(dump_layout_json(scene, spec, 0, SfText {}))?
+}
+
+test "bloodshot.preview: draw_hash reflects layer transform/effects, border width, run loose, clip radii, and slab-tri layers" {
+    let base = HashSensitivityRig {}
+    let h_base = hash_for_rig(base)?
+
+    // Layer rotation (+10 vs -10 with identical AABB), blur, blend, and effects each change draw_hash.
+    let h_rot_pos = hash_for_rig(HashSensitivityRig { rotate_deg: 10.0, ..base })?
+    let h_rot_neg = hash_for_rig(HashSensitivityRig { rotate_deg: -10.0, ..base })?
+    assert h_rot_pos != h_base && h_rot_neg != h_base && h_rot_pos != h_rot_neg
+    assert hash_for_rig(HashSensitivityRig { blur_px: 8.0, ..base })? != h_base
+    assert hash_for_rig(HashSensitivityRig { screen_blend: true, ..base })? != h_base
+    assert hash_for_rig(HashSensitivityRig { with_fx: true, ..base })? != h_base
+
+    // QuadInst.border width, TextRun.loose, and rounded ClipRect.radii each change draw_hash.
+    assert hash_for_rig(HashSensitivityRig { border_w: 4.0, ..base })? != h_base
+    assert hash_for_rig(HashSensitivityRig { loose: 1.0, ..base })? != h_base
+    assert hash_for_rig(HashSensitivityRig { clip_radius: 14.0, ..base })? != h_base
+
+    // Slab triangles obey layer visibility and transform: hidden-layer slab tri matches absent,
+    // while visible +15 deg vs -15 deg differ from base and each other.
+    let h_slab_hidden = hash_for_rig(HashSensitivityRig { slab_tri_mode: 1u32, ..base })?
+    let h_slab_pos = hash_for_rig(HashSensitivityRig { slab_tri_mode: 2u32, ..base })?
+    let h_slab_neg = hash_for_rig(HashSensitivityRig { slab_tri_mode: 3u32, ..base })?
+    assert h_slab_hidden == h_base
+    assert h_slab_pos != h_base && h_slab_neg != h_base && h_slab_pos != h_slab_neg
+
+    // Stage.record_tri_group increments dropped past STAGE_MAX_TRI_GROUPS with 0 heap allocs.
+    let st = Stage.new(CompiledTimeline.empty(ms(100)))
+    let a0 = std.perf.heap_allocs()
+    for i in 0..(STAGE_MAX_TRI_GROUPS + 3) { st.record_tri_group(i, i + 1) }
+    assert std.perf.heap_allocs() == a0
+    assert st.tri_groups.len() == STAGE_MAX_TRI_GROUPS && st.dropped == 3
+}
+
+@derive(Copy)
+priv struct IsolatedOuterRig {}
+
+impl Painter for IsolatedOuterRig {
+    fn draw(_r: IsolatedOuterRig, _s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let red = ui.Color.srgb(220u8, 42u8, 54u8, 1.0)
+        let white = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
+
+        // Inner layer: scale 1.5x about (100, 100). Outer isolated group: scale 2.0x about (100, 100) + move (40, -20).
+        // Combined scale = 3.0x; point (100, 100) -> (140, 80); (110, 120) -> (170, 140).
+        let inner = bloodshot.gpu.LayerTransform.about(100.0, 100.0).scaled(1.5)
+        let outer = bloodshot.gpu.LayerTransform.about(100.0, 100.0).scaled(2.0).moved(40.0, -20.0)
+        stage.layer_begin(v, inner)
+        let li = stage.layers.len() - 1
+        stage.layers[li].isolation = 1u32
+        stage.layers[li].outer = outer
+
+        stage.tag_begin(v, "prop:iso_tri")
+        stage.tri(ui.engine.tri_solid(100.0, 100.0, 110.0, 100.0, 110.0, 120.0, red, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.tag_end(v)
+
+        stage.tag_begin(v, "hud:iso_text")
+        let tp = place(mut v, "iso_tp", 100.0, 100.0, 80.0, 24.0)
+        let ts = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(white) })
+        v.text_box("iso_tb", "Iso", ui.Sizing.Fixed { pt: 80.0 }, ui.Sizing.Fixed { pt: 24.0 }, ts)
+        v.end(move tp)
+        stage.tag_end(v)
+
+        stage.layer_end(v)
+        v.end(move root)
+    }
+}
+
+test "bloodshot.preview: isolated layer outer transform applies to tri bounds and effective_size_pt" {
+    // Direct unit check: opposite 45-deg rotations cancel on triangle vertices and scales multiply.
+    let inner = bloodshot.gpu.LayerTransform.about(50.0, 50.0).rotated(45.0).scaled(1.5)
+    let outer = bloodshot.gpu.LayerTransform.about(50.0, 50.0).rotated(-45.0).scaled(2.0)
+    let inst = bloodshot.gpu.LayerInst {
+        isolation: 1u32, xform: inner, outer, ..bloodshot.gpu.LayerInst.zero()
+    }
+    let layers = [inst]
+    let sf = layer_scale_factor(layers, .Some(0))
+    assert (sf - 3.0).abs() < 0.01
+    let tri_r = map_tri_bounds_for_layer([50.0, 50.0], [60.0, 50.0], [60.0, 70.0], layers, .Some(0))
+    assert (tri_r.x - 50.0).abs() < 0.05 && (tri_r.y - 50.0).abs() < 0.05
+    assert (tri_r.w - 30.0).abs() < 0.05 && (tri_r.h - 60.0).abs() < 0.05
+
+    // End-to-end dump_layout_json: isolated outer transform scales text effective_size_pt and tri view bounds.
+    let spec = CanvasSpec.hd1080p60()
+    let dur = ms(200)
+    let scene = Scene {
+        title: "Isolated Outer", spec, duration_ns: dur, tl: CompiledTimeline.empty(dur),
+        rig: IsolatedOuterRig {}, audio: [], auto_glide: false,
+    }
+    let js = dump_layout_json(scene, spec, 0, SfText {})
+    let doc = std.json.Value.parse_bytes(std.bytes.of_str(js))?
+
+    let runs = doc.get("runs")?
+    assert runs.len() == 1
+    let eff = runs.at(0)?.get("effective_size_pt")?.as_f64() ?? 0.0
+    assert (eff - 48.0).abs() < 0.05
+
+    let views = doc.get("views")?
+    assert views.len() == 2
+    let v_tri = views.at(0)?
+    assert v_tri.get("name")?.as_str() == .Some("prop:iso_tri")
+    let b = v_tri.get("bounds")?
+    assert ((b.get("x")?.as_f64() ?? 0.0) - 140.0).abs() < 0.05
+    assert ((b.get("y")?.as_f64() ?? 0.0) - 80.0).abs() < 0.05
+    assert ((b.get("w")?.as_f64() ?? 0.0) - 30.0).abs() < 0.05
+    assert ((b.get("h")?.as_f64() ?? 0.0) - 60.0).abs() < 0.05
+}

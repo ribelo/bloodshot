@@ -291,6 +291,9 @@ priv fn parse_layout_range(item: str, dots: u64, fps: Fps, total: u64, mut out: 
 /// Parses `--dump-layout` into one exact timestamp (backward-compatible single mode) or an
 /// ordered list of comma-separated timestamps and `START..END` / `START..=END` frame ranges.
 priv fn parse_layout_times(raw: str, fps: Fps, total: u64) -> LayoutDumpSpec fails { Error } {
+    if raw.trim().is_empty() {
+        fail err(ErrorKind.Cli, "missing timestamp in --dump-layout '$raw'")
+    }
     if !raw.contains(",") && !raw.contains("..") {
         let t_ns = parse_time_ns(raw, fps)?
         require_frame_in_bounds(ns_to_frame(t_ns, fps), total)?
@@ -419,7 +422,7 @@ pub fn FilmCli.uses_audio(c: FilmCli) -> bool {
     if stray_is_set(c.audio_out) { return !c.no_audio }
     if stray_is_set(c.audio_copy) { return false }
     if c.no_audio || c.draft || c.previs || (c.preset is .Some(p) && (p == "draft" || p == "previs")) { return false }
-    if c.params || c.scout || stray_is_set(c.dump_layout) || stray_is_set(c.export_glb) || stray_is_set(c.pick) { return false }
+    if c.params || c.scout || c.dump_layout is .Some(_) || stray_is_set(c.export_glb) || stray_is_set(c.pick) { return false }
     if c.lint { return true }
     !(stray_is_set(c.crop) || stray_is_set(c.beats) || stray_is_set(c.stills) ||
       stray_is_set(c.strip) || stray_is_set(c.still))

@@ -42,6 +42,10 @@ test "bloodshot.runner: stateless adaptive probe and pure CPU dump_layout_json" 
         assert js.contains("\"boxes\":[")
         assert js.contains("Hello \\\"JSON\\\"")
         assert js.contains("\"margins\":{")
+        assert js.contains("\"views\":[]")
+        assert js.contains("\"effective_size_pt\":")
+        assert js.contains("\"fits\":true")
+        assert js.contains("\"draw_hash\":\"")
         true
     } catch { Error { .. } => false }
     assert ok_scene

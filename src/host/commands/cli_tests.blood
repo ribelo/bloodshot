@@ -640,7 +640,7 @@ test "bloodshot.cli: parse_layout_times keeps single mode and expands lists and 
     let single_range = parse_layout_times("f2..f3", fps, 10)?
     assert single_range.multi && single_range.times_ns.len() == 1 && single_range.times_ns[0] == frame_to_ns(2, fps)
 
-    let bad = ["f1,,f2", "f2,", ",f0", "f3..f3", "f5..f2", "f5..=f2", "..f3", "f0..", "f0..=", "f0..f11", "f0..=f10", "f0,f10", "f0...f2"]
+    let bad = ["", "   ", "\t ", "f1,,f2", "f2,", ",f0", "f3..f3", "f5..f2", "f5..=f2", "..f3", "f0..", "f0..=", "f0..f11", "f0..=f10", "f0,f10", "f0...f2"]
     for raw in bad {
         let rejected = try { let _ = parse_layout_times(raw, fps, 10)?; false } catch {
             Error { kind: ErrorKind.Cli, .. } => true
@@ -675,5 +675,25 @@ test "bloodshot.cli: parse_layout_times keeps single mode and expands lists and 
         assert (frames.at(0)?.get("frame")?.as_u64() ?? 99) == 0
         assert (frames.at(1)?.get("frame")?.as_u64() ?? 99) == 1
         assert (frames.at(2)?.get("frame")?.as_u64() ?? 99) == 0
+    }
+}
+
+test "bloodshot.runner: run_scene_cli rejects empty and whitespace --dump-layout cleanly" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let sc = build_lint_loop_scene("target/unused-dump-layout.wav")
+        for raw in ["", "   "] {
+            let .Ok(bad_cli) = parse_request(["--dump-layout", raw.clone()]) else {
+                assert false
+                return
+            }
+            assert !bad_cli.uses_audio()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = run_scene_cli(sc, move bad_cli)
+            let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert rc == 1u8 && err_txt.contains("missing timestamp in --dump-layout")
+        }
     }
 }
