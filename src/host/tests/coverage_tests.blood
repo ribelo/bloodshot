@@ -1,0 +1,179 @@
+/// Linux mixed-pass capacity and single-shutter spatial coverage.
+namespace bloodshot
+
+@derive(Copy)
+priv struct CoverageCard {}
+impl Painter for CoverageCard {
+    fn draw(r: CoverageCard, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        let red = ui.Color.srgb(216u8, 43u8, 61u8, 1.0)
+        let black = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        let bg = v.style(ui.Style { bg: .Some(black) })
+        let card = v.open_stack("card", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, style: bg, pad: ui.Insets.all(48.0) })
+        let label = v.style(ui.Style { font: ui.Font.sized(52.0, ui.FACE_SEMIBOLD), color: .Some(white) })
+        v.text("caption", "Spatial coverage", label)
+        v.end(move card)
+        let circle = ShapePath.ellipse(ui.canvas.Pt.new(540.0, 510.0), ui.canvas.Pt.new(700.0, 700.0))
+        stage.clip_path_begin(circle)
+        let rect: [ui.canvas.Pt; 4] = [ui.canvas.Pt.new(100.0, 100.0),ui.canvas.Pt.new(980.0, 100.0),ui.canvas.Pt.new(980.0, 900.0),ui.canvas.Pt.new(100.0, 900.0)]
+        stage.fill_polygon(rect, white, 1.0)
+        stage.clip_path_end()
+        for i in 0..16000 {
+            let x = 60.0 + (i % 160).to_f32() * 6.0
+            let y = 1240.0 + (i / 160).to_f32() * 6.0
+            stage.tri(ui.engine.tri_solid(x, y, x + 5.0, y, x, y + 5.0, red, 1.0, ui.engine.NO_CLIP, 0u32))
+        }
+        stage.tri(ui.engine.tri_solid(60.0, 940.0, 1020.0, 1160.0, 60.0, 1160.0, white, 1.0, ui.engine.NO_CLIP, 0u32))
+        // Two translucent faces meet on pixel centers.
+        // At y=1170.5 coverage is exactly half. Reversing the winding
+        // must not change any component of the gradient.
+        stage.tri(ui.engine.tri_inst(160.0, 1170.5, 416.0, 1170.5, 160.0, 1234.5, black, white, black, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.tri(ui.engine.tri_inst(440.0, 1170.5, 440.0, 1234.5, 696.0, 1170.5, black, black, white, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.tri(ui.engine.tri_solid(720.0, 1170.5, 776.0, 1170.5, 720.0, 1226.5, white, 0.5, ui.engine.NO_CLIP, 0u32))
+        stage.tri(ui.engine.tri_solid(800.75, 1170.75, 856.0, 1170.75, 800.75, 1226.75, white, 1.0, ui.engine.NO_CLIP, 56u32))
+        stage.tri(ui.engine.tri_solid(880.0, 1170.5, 1020.0, 1170.5, 880.0, 1174.5, white, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.tri(ui.engine.tri_solid(880.0, 1190.0, 930.0, 1190.0, 880.0, 1240.0, red, 0.5, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+        stage.tri(ui.engine.tri_solid(930.0, 1240.0, 880.0, 1240.0, 930.0, 1190.0, red, 0.5, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+        stage.tri(ui.engine.tri_solid(64.0, 1170.0, 120.0, 1170.0, 120.0, 1226.0, white, 0.5, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
+        stage.tri(ui.engine.tri_solid(64.0, 1170.0, 120.0, 1226.0, 64.0, 1226.0, white, 0.5, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB))
+        stage.tri(ui.engine.tri_solid(16.0, 20.125, 112.0, 20.125, 16.0, 44.0, white, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.tri(ui.engine.tri_solid(124.0, 20.0625, 216.0, 20.0625, 124.0, 44.0, white, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.layer_end(v)
+        v.end(move root)
+    }
+}
+priv fn coverage_scene() -> Scene<CoverageCard> fails { Error } {
+    let seq = Seq.new()
+    let _ = seq.beat("Test")
+    seq.seek(ms(100))
+    let size = CanvasSpec.hd1080p60().with_size_px(EvenPx(1080u32),EvenPx(1920u32))
+    Scene<CoverageCard> {
+        title: "Spatial coverage", duration_ns: ms(100), rig: CoverageCard {}, audio: []
+        spec: CanvasSpec { scale: .OneX, ..size }, tl: seq.compile_timeline()?
+    }
+}
+test "bloodshot.gpu: Linux resolves dense mixed triangles in a single shutter sample" {
+    if std.os.target_os() != 0u8 { return }
+    provide { ui.WindowHost, Host, TextHost } {
+        let scene = coverage_scene()?
+        let spec = scene.spec
+        assert spec.shutter_samples == 1u8
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        h.frame(scene, 0)
+        assert h.stage.dropped == 0 && h.stage.layers.len() == 1
+        assert h.fb.tris.len() > 16000 && h.fb.quads.len() > 0 && h.fb.runs.len() > 0
+        let lx = PostScratch.new()
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+        // The diagonal is submitted last, past both old ring limits.
+        let partial = 0u64
+        for y in 940..1160 {
+            for x in 60..1020 {
+                let c = std.buf.get<u8>(pixels, 4 * (y * 1080 + x))
+                if c > 10u8 && c < 245u8 { partial += 1 }
+            }
+        }
+        assert partial > 500
+        // sRGB encoding of .5 * (x+.5)/256 at four subpixel samples.
+        for probe in [(32u64, 71u8), (96u64, 120u8), (160u64, 152u8), (224u64, 177u8)] {
+            let offset = 4 * (1170 * 1080 + 160 + probe.0)
+            for k in 0..4 {
+                let c = std.buf.get<u8>(pixels, offset + k)
+                if k == 3 { assert c == 255u8 } else { assert c >= probe.1 - 2u8 && c <= probe.1 + 2u8 }
+                assert std.buf.get<u8>(pixels, offset + k + 4 * 280) == c
+            }
+        }
+        // Half-opacity sRGB (216,43,61) over opaque black, in BGRA order.
+        let red_half: [u8; 4] = [42u8, 29u8, 158u8, 255u8]
+        for k in 0..4 {
+            let ref = std.buf.get<u8>(pixels, 4 * (1195 * 1080 + 885) + k)
+            assert ref == red_half[k]
+        }
+        for i in 2..48 {
+            for j in 2..48 {
+                for k in 0..4 {
+                    let ref = std.buf.get<u8>(pixels, 4 * (1195 * 1080 + 885) + k)
+                    assert std.buf.get<u8>(pixels, 4 * ((1190 + i) * 1080 + 880 + j) + k) == ref
+                }
+            }
+        }
+        let quarter = std.buf.get<u8>(pixels, 4 * (1170 * 1080 + 732))
+        assert quarter >= 135u8 && quarter <= 139u8
+        assert std.buf.get<u8>(pixels, 4 * (1170 * 1080 + 812)) == 0u8
+        assert std.buf.get<u8>(pixels, 4 * (1171 * 1080 + 812)) == 255u8
+        // CA and BC of the same all-sharp triangle.
+        assert std.buf.get<u8>(pixels, 4 * (1182 * 1080 + 800)) == 0u8
+        assert std.buf.get<u8>(pixels, 4 * (1182 * 1080 + 801)) == 255u8
+        assert std.buf.get<u8>(pixels, 4 * (1182 * 1080 + 844)) == 0u8
+        assert std.buf.get<u8>(pixels, 4 * (1182 * 1080 + 843)) == 255u8
+        // At (991.5,1171.5) only the acute hypotenuse limits coverage to 31.4%.
+        let slope = std.buf.get<u8>(pixels, 4 * (1171 * 1080 + 991))
+        assert slope >= 150u8 && slope <= 154u8
+        let tip = std.buf.get<u8>(pixels, 4 * (1170 * 1080 + 1019))
+        assert tip >= 185u8 && tip <= 190u8
+        assert std.buf.get<u8>(pixels, 4 * (1170 * 1080 + 1022)) == 0u8
+        let flat = std.buf.get<u8>(pixels, 4 * (1180 * 1080 + 92))
+        assert flat > 100u8 && flat < 230u8
+        for i in 2..54 {
+            for j in 2..54 {
+                for k in 0..4 {
+                    let expected = if k == 3 { 255u8 } else { flat }
+                    assert std.buf.get<u8>(pixels, 4 * ((1170 + i) * 1080 + 64 + j) + k) == expected
+                }
+            }
+        }
+        // The 48:11 edge visits 48 subpixel phases over this interval.
+        let seen = std.buf.filled<u8>(256, 0u8)
+        let levels = 0u64
+        for x in 108..156 {
+            for y in 950..963 {
+                let c = std.buf.get<u8>(pixels, 4 * (y * 1080 + x)).to_u64()
+                if c > 10 && c < 245 && std.buf.get<u8>(seen, c) == 0u8 {
+                    std.buf.set<u8>(mut seen, c, 1u8)
+                    levels += 1
+                }
+            }
+        }
+        assert levels >= 30
+        assert std.buf.get<u8>(pixels, 4 * (510 * 1080 + 540)) == 255u8
+        assert std.buf.get<u8>(pixels, 4 * (170 * 1080 + 200)) == 0u8
+    }
+}
+
+test "bloodshot.gpu: Linux coverage resolves one physical pixel at Retina2x and FourX" {
+    if std.os.target_os() != 0u8 { return }
+    provide { ui.WindowHost, Host, TextHost } {
+        let scales: [BackingScale; 2] = [.Retina2x, .FourX]
+        for scale in scales {
+            let scene = coverage_scene()?
+            scene.spec = CanvasSpec { scale, ..scene.spec }
+            let spec = scene.spec
+            let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+            defer sh.close()
+            let h = EvalHarness.new(scene)
+            h.frame(scene, 0)
+            let lx = PostScratch.new()
+            let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+            let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+            capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+            // Top edge at 20.125 pt (inside the 48 pt black top pad): 75% and 50% coverage, in linear light.
+            let factor = scale.factor().to_u64()
+            let offset = 4 * (20 * 1080 + 24) * factor
+            let edge = std.buf.get<u8>(pixels, offset)
+            let expected = if factor == 2 { 225u8 } else { 188u8 }
+            assert edge >= expected - 2u8 && edge <= expected + 2u8
+            if factor == 4 {
+                // A 2x AA width would give 62.5% instead of 75% here.
+                let phase = std.buf.get<u8>(pixels, 4 * (20 * 1080 + 132) * factor)
+                assert phase >= 223u8 && phase <= 227u8
+            }
+            assert std.buf.get<u8>(pixels, offset - 4320) == 0u8
+            assert std.buf.get<u8>(pixels, offset + 4320) == 255u8
+        }
+    }
+}

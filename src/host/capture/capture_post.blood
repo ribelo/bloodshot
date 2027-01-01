@@ -640,7 +640,7 @@ priv fn export_scene_png<Rig: Painter>(
     // on Windows, pkg/ui's D3D12 screenshot writer skips linear unpremultiplication.
     // Route --transparent through capture_scene_bgra so --still matches --stills.
     let os = std.os.target_os()
-    if stage.needs_gpu_post() || spec.deep || (transparent && (os == 0u8 || os == 2u8)) {
+    if stage.needs_gpu_post() || spec.deep || ((transparent || !fb.tris.is_empty()) && os == 0u8) || (transparent && os == 2u8) {
         let total_bytes = spec.frame_bytes()
         if std.buf.len<u8>(bgra) < total_bytes { bgra = std.buf.filled<u8>(total_bytes, 0u8) }
         let out_sl: [u8] = std.buf.slice_mut<u8>(mut bgra, 0, total_bytes)
