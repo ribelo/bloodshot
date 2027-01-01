@@ -281,3 +281,47 @@ test "bloodshot.sdf3d_ops: sdf_extrude_wall has positive signed volume and outwa
     assert sdf_extrude_wall(seg, CrackWallSpec { depth: 0.0, thickness: 0.01 }).indices.is_empty()
     assert sdf_extrude_wall(seg, CrackWallSpec { depth: -0.1, thickness: 0.01 }).indices.is_empty()
 }
+
+test "bloodshot.sdf_grid: MC sphere, round-box, torus, and gyroid are watertight outward 2-manifolds" {
+    let g = SdfGrid { min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5), nx: 32u32, ny: 32u32, nz: 32u32 }
+    let sph = sdf_mesh_field(SdfV2Sphere { r: 1.0 }, g)?
+    let st_s = sdf_check_manifold(sph.mesh)
+    assert st_s.boundary == 0 && st_s.non_manifold == 0
+    assert std.f64.abs(st_s.signed_volume - 4.1887902f64) / 4.1887902f64 < 0.02
+    for i in 0..sph.mesh.positions.len() {
+        let p = sph.mesh.positions[i]
+        let n = sph.mesh.normals[i]
+        assert sdf_unit(p).dot(n) > 0.9
+    }
+
+    // Non-multiple-of-8 grid tests partial border bricks too.
+    let gb = SdfGrid { min: v3(-1.2, -1.2, -1.2), max: v3(1.2, 1.2, 1.2), nx: 29u32, ny: 27u32, nz: 31u32 }
+    let bx = sdf_mesh_field(SdfV2RoundBox { half: v3(0.7, 0.6, 0.5), r: 0.12 }, gb)?
+    let st_b = sdf_check_manifold(bx.mesh)
+    assert st_b.boundary == 0 && st_b.non_manifold == 0 && st_b.signed_volume > 0.5
+
+    let gt = SdfGrid { min: v3(-1.5, -0.8, -1.5), max: v3(1.5, 0.8, 1.5), nx: 36u32, ny: 24u32, nz: 36u32 }
+    let tor = sdf_mesh_field(SdfV2Torus { major: 0.85, minor: 0.3 }, gt)?
+    let st_t = sdf_check_manifold(tor.mesh)
+    assert st_t.boundary == 0 && st_t.non_manifold == 0 && st_t.signed_volume > 1.0
+
+    let gg = SdfGrid { min: v3(-1.2, -1.2, -1.2), max: v3(1.2, 1.2, 1.2), nx: 32u32, ny: 32u32, nz: 32u32, lipschitz: 2.0 }
+    let gyr = sdf_mesh_field(SdfV2GyroidBall { r: 0.9, freq: 5.0, thick: 0.35 }, gg)?
+    let st_g = sdf_check_manifold(gyr.mesh)
+    assert st_g.boundary == 0 && st_g.non_manifold == 0 && st_g.signed_volume > 0.0
+}
+
+test "bloodshot.sdf_grid: SurfaceNets sphere is watertight with outward normals" {
+    let g = SdfGrid {
+        min: v3(-1.5, -1.5, -1.5), max: v3(1.5, 1.5, 1.5),
+        nx: 28u32, ny: 28u32, nz: 28u32,
+        mesher: SdfMesher.SurfaceNets,
+    }
+    let res = sdf_mesh_field(SdfV2Sphere { r: 1.0 }, g)?
+    let st = sdf_check_manifold(res.mesh)
+    assert st.boundary == 0 && st.non_manifold == 0
+    assert std.f64.abs(st.signed_volume - 4.1887902f64) / 4.1887902f64 < 0.03
+    for i in 0..res.mesh.positions.len() {
+        assert sdf_unit(res.mesh.positions[i]).dot(res.mesh.normals[i]) > 0.9
+    }
+}

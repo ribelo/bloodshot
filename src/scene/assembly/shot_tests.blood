@@ -403,3 +403,37 @@ test "bloodshot.shot: invalid mesh, map-slot conflict, and NoChart are named fau
     }
     assert nc_msg == "piv"
 }
+
+test "bloodshot.shot: shutter trace guard handles diagonal, sheared, and 90 deg quarter-turn poses" {
+    let a = Assembly.new("diag")
+    let p = a.group("p", .Root, bloodshot.Transform3D {})
+    let rig = Assembly.seal(move a)?
+    let g = bloodshot.Geometry3D {}
+    install_pure(mut rig, mut g)?
+    let s = bloodshot.Scene3D {}
+    s.begin(make_cam(), bloodshot.Trace3D {})
+    let id = bloodshot.Transform3D {}
+    let diag = bloodshot.v3(1.0, 1.0, 1.0)
+    let wz = bloodshot.v3(0.0, 0.0, 1.0)
+    rig.expose(mut s, Exposure {}, Exposure { poses: [(p, id.rotated_about(diag, deg(80.0)))] })?
+    rig.expose(mut s, Exposure {}, Exposure { poses: [(p, id.rotated_about(diag, deg(90.0)))] })?
+    let qa = bloodshot.Transform3D { x: bloodshot.v3(1.0, 1.0, 0.0), y: bloodshot.v3(0.0, 0.0, 1.0), z: bloodshot.v3(1.0, -1.0, 0.0) }
+    let qb = bloodshot.Transform3D { x: qa.y, y: qa.x.mul(-1.0), z: qa.z }
+    rig.expose(mut s, Exposure { poses: [(p, qa)] }, Exposure { poses: [(p, qb)] })?
+    let sh80 = id.scaled(1.0, 1.0, 0.5).pitch(deg(45.0))
+    rig.expose(mut s, Exposure { poses: [(p, sh80)] }, Exposure { poses: [(p, sh80.rotated_about(wz, deg(80.0)))] })?
+    let sh100 = id.scaled(1.0, 1.0, 2.0).pitch(deg(45.0))
+    let bad_pairs = [
+        (id, id.rotated_about(diag, deg(100.0))),
+        (id, id.rotated_about(diag, deg(90.01))),
+        (sh100, sh100.rotated_about(wz, deg(100.0))),
+    ]
+    for pair in bad_pairs {
+        let why = try {
+            rig.expose(mut s, Exposure { poses: [(p, pair.0)] }, Exposure { poses: [(p, pair.1)] })?
+            ""
+        } catch { Error.Invalid { why, .. } => why, e => fail e }
+        assert why == "turns more than 90 degrees inside one shutter"
+    }
+    assert !shutter_turn_ok(id, bloodshot.Transform3D { x: bloodshot.v3(std.f32.NAN, 0.0, 0.0) })
+}

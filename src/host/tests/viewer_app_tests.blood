@@ -475,3 +475,55 @@ test "bloodshot.viewer_app: select cancels active build and film resolution requ
         assert (try { let _ = viewer_film_bin(dir, "demo")?; false } catch { Error { .. } => true })
     }
 }
+
+test "bloodshot.viewer_annotate: JSON, agent prompt, and hermetic export files" {
+    let o = orbit_new()
+    let _ = orbit_drag(mut o, -85.0, 30.0, 10u64, false); let _ = orbit_zoom_step(mut o, true, 20u64)
+    let a = ann_new()
+    a.selected = .Some(PickHit {
+        draw_index: 14, mesh_id: 7u32, world_pos: v3(0.12, 1.40, -0.05), distance: 3.5,
+        albedo: v3(0.8, 0.6, 0.2), roughness: 0.32, metallic: 0.85, transmission: 0.0, ior: 1.5,
+        world_min: v3(0.0, 1.0, -0.2), world_max: v3(0.3, 1.8, 0.1), screen_u: 0.5, screen_v: 0.4,
+    })
+    ann_add_pin(mut a, 0.5, 0.4)
+    ann_start_note(mut a)
+    a.note_draft = "make \"brass\" warmer"
+    ann_commit_note(mut a)
+    let prompt = format_review_prompt("Tin Lighthouse", 0, o, a, "review_0_001.png")
+    assert prompt.contains("In Tin Lighthouse (f0, yaw +34°, elev +12°, dist 0.85×)")
+    assert prompt.contains("part #14 (mesh 7, world [0.12, 1.40, -0.05]): make \"brass\" warmer")
+    let js = format_review_json("Tin \"L\"", 0, 0u64, o, a, "target/annotations/review_0_001.png")
+    assert js.contains("\"title\":\"Tin \\\"L\\\"\"") && js.contains("\"draw_index\":14")
+    provide { std.sys.SystemFs } {
+        let r1 = export_review_files("target/viewer_annotate_test", "Tin", 0, 0u64, o, mut a)?
+        let r2 = export_review_files("target/viewer_annotate_test", "Tin", 0, 0u64, o, mut a)?
+        defer {
+            std.sys.Fs.remove(r1.json_path) ?? (); std.sys.Fs.remove(r1.txt_path) ?? ()
+            std.sys.Fs.remove(r2.json_path) ?? (); std.sys.Fs.remove(r2.txt_path) ?? ()
+        }
+        assert r1.json_path != r2.json_path
+        assert (std.sys.Fs.read_text(r1.txt_path) ?? "").contains("part #14")
+        assert (std.sys.Fs.read_text(r1.json_path) ?? "").contains("\"roughness\":0.3200")
+
+        let .Some(cap_dir) = open_test_dir("viewer_annotate_cap") else { assert false; return }
+        defer { let _ = try { std.sys.Fs.remove_tree(cap_dir)?; true } catch { std.sys.IoError { .. } => false } }
+        write_text_file("$cap_dir/review_0_9999.json", "keep")?
+        write_text_file("$cap_dir/review_3_9999.png", "keep")?
+        let ac = ann_new(); ac.export_seq = 9998u32
+        assert (try {
+            let _ = export_review_files(cap_dir, "Tin", 0, 0u64, o, mut ac)?
+            false
+        } catch { Error { kind, .. } => kind == ErrorKind.Io })
+        assert (try {
+            let _ = export_review_files(cap_dir, "Tin", 3, 0u64, o, mut ac)?
+            false
+        } catch { Error { kind, .. } => kind == ErrorKind.Io })
+        assert ac.export_seq == 9998u32 && (std.sys.Fs.read_text("$cap_dir/review_0_9999.json") ?? "") == "keep"
+        let want_stem = std.path.join_in(std.path.host_flavor(), cap_dir, "review_1_9999")
+        assert (export_review_files(cap_dir, "Tin", 1, 0u64, o, mut ac)?).stem == want_stem && ac.export_seq == 9999u32
+        assert (try {
+            let _ = export_review_files(cap_dir, "Tin", 2, 0u64, o, mut ac)?
+            false
+        } catch { Error { kind, .. } => kind == ErrorKind.Io })
+    }
+}

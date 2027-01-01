@@ -190,3 +190,108 @@ test "project avwriter: ProRes 4444 opens and writes opaque and transparent fram
         }
     }
 }
+
+priv fn preview_reply_sha(reply: str) -> str {
+    let first: u64 = reply.find_byte_in(0, reply.len, ' ')
+    let second: u64 = reply.find_byte_in(first + 1, reply.len, ' ')
+    let third: u64 = reply.find_byte_in(second + 1, reply.len, ' ')
+    reply[(second + 1)..third].clone()
+}
+
+test "linear_preview: target clash is rejected before draw_linear_plate and leaks no queued layer" {
+    provide { std.sys.SystemFs, Host } {
+        let Option.Some(dir) = open_test_dir("lp_clash") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let flavor = std.path.host_flavor()
+        let abs_dir = std.sys.Fs.resolve(dir) ?? dir.clone()
+        let manifest_path = std.path.join_in(flavor, abs_dir, "project.json")
+        let plate = std.path.join_in(flavor, abs_dir, "plate.exr")
+        let out = std.path.join_in(flavor, abs_dir, "frame.bgra")
+        let seq_dir = std.path.join_in(flavor, abs_dir, "seq_dir")
+        assert fixture_abgr(plate, 4, 4, false, 0.9, 0.2, 0.1, 1.0)
+
+        let proj = preview_test_manifest(2, plate)
+        assert !linear_preview_target_clashes(proj, manifest_path, std.path.join_in(flavor, abs_dir, "clean_out.exr"))
+        let (layers, styles, runs, ids, _) = linear_compile_schedule(proj, [], [1u64])?
+        let state = LinearPreviewState {
+            project: move proj, camera_frames: [], exr_frames: [1u64]
+            layers: move layers, styles: move styles, runs: move runs, ids: move ids
+        }
+        let pixels = std.bytes.Bytes.zeroed(4 * 4 * 4)
+        let stats = std.buf.filled<u64>(LINEAR_PREVIEW_STATS, 0)
+        // With handle = 0, calling draw_linear_plate first would fail with ErrorKind.Host.
+        let bad_targets: Vec<str> = [
+            manifest_path.clone(),
+            plate.clone(),
+            "relative.exr",
+            std.path.join_in(flavor, abs_dir, "../out.exr"),
+            std.path.join_in(flavor, abs_dir, "seq_still.exr"),
+            std.path.join_in(flavor, seq_dir, "out.exr"),
+            std.path.join_in(flavor, abs_dir, "list_b.exr"),
+        ]
+        if std.os.target_os() == 2u8 {
+            bad_targets.push("$abs_dir/..\\out.exr")
+            bad_targets.push(std.path.join_in(flavor, abs_dir, "PLATE.EXR"))
+            bad_targets.push("$abs_dir\\.\\seq_dir\\out.exr")
+            bad_targets.push("$abs_dir\\\\seq_dir\\out.exr")
+            let root_proj = preview_test_manifest(2, "C:\\plate.exr")
+            assert linear_preview_target_clashes(root_proj, "C:\\project.json", "C:\\.\\seq_dir\\out.exr")
+            assert linear_preview_target_clashes(root_proj, "C:\\project.json", "C:\\\\seq_dir\\out.exr")
+        } else {
+            bad_targets.push("$abs_dir/./seq_dir/out.exr")
+            bad_targets.push("$abs_dir//seq_dir/out.exr")
+            let root_proj = preview_test_manifest(2, "/plate.exr")
+            assert linear_preview_target_clashes(root_proj, "/project.json", "/./seq_dir/out.exr")
+            assert linear_preview_target_clashes(root_proj, "/project.json", "//seq_dir/out.exr")
+        }
+        for bad_target in bad_targets {
+            let req = LinearPreviewRequest {
+                reload: false, frame: 0, exr: .Some(bad_target.clone())
+                width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+            }
+            let is_cli = try {
+                let _ = linear_preview_answer(0, mut state, mut pixels, mut stats, req, manifest_path, out)?
+                false
+            } catch {
+                Error { kind, detail } => kind is ErrorKind.Cli && detail.contains("beside the sources")
+            }
+            assert is_cli
+        }
+        // On a real resident renderer, a failed clashing EXR on frame 0 must not leak frame 0's
+        // plate into the subsequent empty frame 1.
+        let reply_after = ""
+        {
+            let h_dirty = Host.linear_open(4u32, 4u32, 24u32, 1u32, 0u32)
+            assert h_dirty != 0
+            defer Host.linear_close(h_dirty)
+            assert Host.linear_bind_seq(h_dirty, 0u32, 0u32, 0i64, 1u64, plate, "") == 1
+            assert Host.linear_preview_open(h_dirty) == 1
+            let clash_req = LinearPreviewRequest {
+                reload: false, frame: 0, exr: .Some(plate.clone())
+                width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+            }
+            assert try {
+                let _ = linear_preview_answer(h_dirty, mut state, mut pixels, mut stats, clash_req, manifest_path, out)?
+                false
+            } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+            let empty_req = LinearPreviewRequest {
+                reload: false, frame: 1, exr: .None
+                width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+            }
+            let got = linear_preview_answer(h_dirty, mut state, mut pixels, mut stats, empty_req, manifest_path, out)?
+            reply_after = move got
+        }
+
+        let h_clean = Host.linear_open(4u32, 4u32, 24u32, 1u32, 0u32)
+        assert h_clean != 0
+        defer Host.linear_close(h_clean)
+        assert Host.linear_bind_seq(h_clean, 0u32, 0u32, 0i64, 1u64, plate, "") == 1
+        assert Host.linear_preview_open(h_clean) == 1
+        let empty_req2 = LinearPreviewRequest {
+            reload: false, frame: 1, exr: .None
+            width: 4u32, height: 4u32, crop: PreviewCrop { w: 4u32, h: 4u32 }
+        }
+        let reply_clean = linear_preview_answer(h_clean, mut state, mut pixels, mut stats, empty_req2, manifest_path, out)?
+        assert preview_reply_sha(reply_after) == preview_reply_sha(reply_clean)
+    }
+}

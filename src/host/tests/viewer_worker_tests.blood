@@ -206,3 +206,54 @@ test "bloodshot.viewer_worker: CPU protocol round-trip (info, pick, export_glb, 
         assert vw_reply_val(w)?.get("ok")? == .Bool { value: true }
     }
 }
+
+test "bloodshot.viewer_child: wc_parse_info and wc_parse_pick round-trip worker replies" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, std.sys.ProcSys, ui.WindowHost, Host } {
+        let sc = vw_test_scene(true)
+        let vw = vw_open(sc, "256x256", "target/vc-unused.bgra")?
+        assert vw_dispatch_str(mut vw, sc, "{\"op\":\"info\"}")
+        let info_line = std.text.from_utf8_lossy(vw.reply.view_of())
+        let info = wc_parse_info(wc_parse_reply(info_line)?)?
+        assert info.title == "Test \"Film\"" && info.fps == 60u32 && info.total_frames == 60 && info.duration_ns == ms(1000)
+            && info.has_3d && info.width == 1920u32 && info.height == 1080u32
+        assert info.beats.len() == 2 && info.beats[0].at_ns == 0u64 && info.beats[1].name == "hit" && info.beats[1].at_ns == ms(500)
+
+        let st = ViewerState { fps: info.fps, total_frames: info.total_frames, beats: move info.beats }
+        let rt = ViewerRuntime {}
+        defer viewer_runtime_close_video(move rt)
+        viewer_step_item_or_beat(mut st, mut rt, 1)
+        assert st.frame == 30 && rt.content_dirty
+        rt.content_dirty = false
+        viewer_step_item_or_beat(mut st, mut rt, -1)
+        assert st.frame == 0 && rt.content_dirty
+
+        assert try {
+            let bad = "{\"ok\":true,\"fps\":30,\"beats\":[{\"name\":\"a\",\"frame\":0},{\"name\":\"b\",\"frame\":15}]}"
+            let _ = wc_parse_info(wc_parse_reply(bad)?)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("worker reply (info)")
+        }
+        let sub_raw = "{\"ok\":true,\"title\":\"\",\"fps\":60,\"total_frames\":1,\"duration_ns\":0,"
+        sub_raw.push("\"width\":16,\"height\":16,\"has_3d\":false,\"progressive\":false,\"spp\":0,")
+        sub_raw.push("\"beats\":[{\"name\":\"s\",\"frame\":1,\"at_ns\":12345}]}")
+        let sub_ns = wc_parse_info(wc_parse_reply(sub_raw)?)?
+        assert sub_ns.title == "" && sub_ns.duration_ns == 0u64 && sub_ns.beats[0].at_ns == 12345u64
+
+        eval_scene_frame_into(sc, 0u64, 0u64, SfText {}, mut vw.eval.stage, mut vw.eval.slab, mut vw.eval.scratch, mut vw.eval.fb)
+        vw.has_rendered = true; vw.rendered_frame = 0u64
+        assert vw_dispatch_str(mut vw, sc, "{\"op\":\"pick\",\"u\":0.5,\"v\":0.5,\"w\":256,\"h\":256}")
+        let pick_line = std.text.from_utf8_lossy(vw.reply.view_of())
+        let .Some(hit) = wc_parse_pick(wc_parse_reply(pick_line)?, 0.5, 0.5)? else { assert false; return }
+        assert hit.draw_index == 0 && std.f32.abs(hit.distance - 4.0) < 0.001
+        assert std.f32.abs(hit.albedo.x - 0.7) < 0.001 && std.f32.abs(hit.albedo.y - 0.2) < 0.001 && std.f32.abs(hit.albedo.z - 0.2) < 0.001
+        assert std.f32.abs(hit.roughness - 0.25) < 0.001 && std.f32.abs(hit.metallic - 0.5) < 0.001
+        assert std.f32.abs(hit.transmission - 0.1) < 0.001 && std.f32.abs(hit.ior - 1.45) < 0.001
+
+        assert wc_parse_pick(wc_parse_reply("{\"ok\":true,\"hit\":false}")?, 0.5, 0.5)?.is_none()
+        let empty_hit_err = try { let _ = wc_parse_pick(wc_parse_reply("{\"ok\":true,\"hit\":true}")?, 0.2, 0.8)?; false } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("missing") && detail.contains("draw_index")
+        }
+        assert empty_hit_err
+    }
+}
