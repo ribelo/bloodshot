@@ -28,6 +28,12 @@ typedef struct {
   uint32_t w, h;
   uint64_t version;
 } Picture;
+// Pipelines, tap lists and the buffer between two passes of soft.h.
+typedef struct {
+  WGPUComputePipeline pipes[2];
+  WGPUBuffer taps[3], jobs[3], mid;
+  bool broken;
+} Soft;
 typedef struct {
   Picture pictures[ChildMax];
   WGPUDevice device;
@@ -35,6 +41,7 @@ typedef struct {
   WGPUBuffer sum, output, params, canvas, plate, filtered, staging;
   uint32_t w, h;
   Routes routes;
+  Soft soft;
 } Resources;
 static _Thread_local Resources devices[ChildMax+1];
 #define gpu (devices[selected])
@@ -82,6 +89,7 @@ uint64_t bloodshot_canvas_last_error(uint8_t *p, uint64_t n) {
 }
 #include "canvas_wgpu_shared.h"
 #include "geometry.h"
+#include "soft.h"
 static void drop_pictures(void) {
   for (unsigned i = 0; i < ChildMax; ++i) {
     Picture *pic = &gpu.pictures[i];
@@ -93,6 +101,7 @@ static void reset(void) {
   drop_pictures();
   clear_pipelines();
   release_routes(&gpu.routes);
+  release_soft(&gpu.soft);
   const WGPUBuffer bufs[] = {gpu.staging, gpu.filtered, gpu.plate, gpu.canvas,
                              gpu.sum, gpu.output, gpu.params};
   bs_canvas_release_wgpu(gpu.warp, gpu.pipeline, bufs,
@@ -173,7 +182,7 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
     return;
   }
   if (!render_source(encoder, target)) return;
-  if (frame.stamps || frame.count || frame.params.layer[BS_LAYER_BLUR]) {
+  if ((frame.stamps || frame.count || frame.params.layer[BS_LAYER_BLUR]) && !soften(encoder, target)) {
     wgpuTextureAddRef(target);
     frame.pending = target;
     return;
