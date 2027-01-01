@@ -33,6 +33,11 @@ priv fn qa_usage_text() -> str {
     s.push("  --sync-window-ms N     Match window in ms for --sync (default 150)\n")
     s.push("  --sections SPEC        Analyze named spans: 'name:start_s:end_s,...'\n")
     s.push("  --stem NAME=FILE.wav   Add a stem WAV for per-stem section/masking QA (repeatable)\n")
+    s.push("  --dialogue-voice NAME  Run per-interval voice-over-bed SNR QA using stem NAME as voice\n")
+    s.push("  --dialogue-intervals F JSON array of {id,text,start_s,end_s} spans (defaults to --sections)\n")
+    s.push("  --dialogue-threshold-db F  Min voice-over-bed broadband SNR margin in dB (default 12)\n")
+    s.push("  --dialogue-band-db F   Optional min 1-4 kHz speech-band SNR margin in dB\n")
+    s.push("  --dialogue-silent-db F Voice RMS floor below which a window is Silent (default -60)\n")
     s.push("  --dialogue FILE.wav    Dialogue WAV for per-interval RMS SNR check (requires --bed)\n")
     s.push("  --bed FILE.wav         Music/foley bed WAV for per-interval RMS SNR check (requires --dialogue)\n")
     s.push("  --min-snr-db F         Fail if any active-speech window SNR is below F dB (advisory if omitted)\n")
@@ -149,6 +154,12 @@ priv struct QaCliOptions {
     bed_path: str = ""
     snr_opts: DialogueSnrOptions = DialogueSnrOptions {}
     has_snr_tuning: bool = false
+    dialogue_voice: str = ""
+    dialogue_intervals_path: str = ""
+    dialogue_cfg: DialogueIntervalConfig = DialogueIntervalConfig {}
+    has_dialogue_threshold: bool = false
+    has_dialogue_band: bool = false
+    has_dialogue_silent: bool = false
     want_chroma: bool = false
     want_loop_audio: bool = false
     want_seam: bool = false
@@ -249,6 +260,31 @@ priv fn parse_qa_args(args: Vec<str>) -> Option<QaCliOptions> fails { Error } {
             opts.section_marks = parse_qa_sections(need_arg(args, mut i, a)?)?
         } else if a == "--stem" {
             opts.stem_specs.push(parse_qa_stem_arg(need_arg(args, mut i, a)?)?)
+        } else if a == "--dialogue-voice" {
+            opts.dialogue_voice = need_arg(args, mut i, a)?
+        } else if a == "--dialogue-intervals" {
+            opts.dialogue_intervals_path = need_arg(args, mut i, a)?
+        } else if a == "--dialogue-threshold-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) || v < 0.0 || v > 120.0 {
+                fail err(ErrorKind.Cli, "--dialogue-threshold-db must be finite in [0, 120]")
+            }
+            opts.has_dialogue_threshold = true
+            opts.dialogue_cfg = DialogueIntervalConfig { threshold_db: v.to_f32(), ..opts.dialogue_cfg }
+        } else if a == "--dialogue-band-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) || v < 0.0 || v > 120.0 {
+                fail err(ErrorKind.Cli, "--dialogue-band-db must be finite in [0, 120]")
+            }
+            opts.has_dialogue_band = true
+            opts.dialogue_cfg = DialogueIntervalConfig { band_threshold_db: .Some(v.to_f32()), ..opts.dialogue_cfg }
+        } else if a == "--dialogue-silent-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) || v < -120.0 || v > -20.0 {
+                fail err(ErrorKind.Cli, "--dialogue-silent-db must be finite in [-120, -20]")
+            }
+            opts.has_dialogue_silent = true
+            opts.dialogue_cfg = DialogueIntervalConfig { silent_voice_dbfs: v.to_f32(), ..opts.dialogue_cfg }
         } else if a == "--dialogue" {
             opts.dialogue_path = need_arg(args, mut i, a)?
         } else if a == "--bed" {
@@ -352,6 +388,14 @@ priv fn validate_qa_options(mut opts: QaCliOptions) needs { std.sys.Fs } fails {
     }
     if opts.cue_specs.len() > 0 && (!has_pic || !has_audio) {
         fail err(ErrorKind.Cli, "--cues requires both picture (--frames DIR or --video FILE) and --audio FILE.wav")
+    }
+    if opts.dialogue_voice.len() > 0 && opts.stem_specs.len() < 2 {
+        fail err(ErrorKind.Cli, "--dialogue-voice requires at least 2 --stem inputs (voice plus competing bed)")
+    }
+    let has_dialogue_opts = opts.dialogue_intervals_path.len() > 0
+        || opts.has_dialogue_threshold || opts.has_dialogue_band || opts.has_dialogue_silent
+    if has_dialogue_opts && opts.dialogue_voice.len() == 0 {
+        fail err(ErrorKind.Cli, "--dialogue-intervals and --dialogue-*-db require --dialogue-voice NAME")
     }
     validate_qa_outputs(opts)?
 }

@@ -31,6 +31,7 @@ priv struct QaRunResults {
     cue_reps: Vec<QaCueResult> = []
     stem_reps: Vec<StemReport> = []
     dialogue_snr: Option<DialogueSnrReport> = .None
+    dialogue_rep: Option<DialogueIntervalReport> = .None
 }
 
 /// FFmpeg cannot backpatch RIFF or data lengths on stdout. Only accept the
@@ -107,7 +108,7 @@ priv fn qa_run_audio_buffer(
     out.aud_rep = .Some(analyze_audio_qa(buf, AudioGateConfig.default(), opts.acfg))
 }
 
-priv fn qa_run_stems(opts: QaCliOptions) -> Vec<StemReport> needs { std.sys.Fs } fails { Error } {
+priv fn qa_run_stems(opts: QaCliOptions, mut out: QaRunResults) needs { std.sys.Fs } fails { Error } {
     let inputs_v: Vec<StemInput> = Vec.with_capacity(opts.stem_specs.len())
     let stem_sr: u32 = 0u32
     let max_f: u64 = 0
@@ -128,7 +129,10 @@ priv fn qa_run_stems(opts: QaCliOptions) -> Vec<StemReport> needs { std.sys.Fs }
     } else {
         [SectionMark { name: "full", start_s: 0.0, end_s: max_f.to_f64() / stem_sr.to_f64() }]
     }
-    analyze_stems(inputs_v.view_of(), stem_sr, marks_use.view_of())
+    out.stem_reps = analyze_stems(inputs_v.view_of(), stem_sr, marks_use.view_of())
+    if opts.dialogue_voice.len() > 0 {
+        out.dialogue_rep = .Some(run_dialogue_stems_qa(inputs_v.view_of(), stem_sr, max_f, opts)?)
+    }
 }
 
 priv fn execute_qa_checks(opts: QaCliOptions) -> (QaRunResults, QaPictureContext)
@@ -173,7 +177,7 @@ priv fn execute_qa_checks(opts: QaCliOptions) -> (QaRunResults, QaPictureContext
         qa_run_audio(opts, frame_lumas.view_of(), pic_fps, frame_starts_ns.view_of(), mut out)?
     }
     if opts.stem_specs.len() > 0 {
-        out.stem_reps = qa_run_stems(opts)?
+        qa_run_stems(opts, mut out)?
     }
     if opts.dialogue_path.len() > 0 {
         out.dialogue_snr = .Some(run_dialogue_snr_files(opts.dialogue_path, opts.bed_path, opts.snr_opts)?)
@@ -218,6 +222,7 @@ priv fn format_qa_json(opts: QaCliOptions, res: QaRunResults, passed: bool, pic_
     if res.strict_peak is .Some(sp) { out.push(",\"strict_peak\":${strict_peak_json(sp)}") }
     if res.sync_rep is .Some(sr) { out.push(",\"sync\":${sync_report_json(sr)}") }
     if res.dialogue_snr is .Some(ds) { out.push(",\"dialogue_snr\":${dialogue_snr_json(ds)}") }
+    if res.dialogue_rep is .Some(dr) { out.push(",\"dialogue_intervals\":${dr.to_json()}") }
     if res.video_audio is .Some(va) { out.push(",\"video_audio\":${video_audio_json(va)}") }
     out.push("}\n")
     out
@@ -252,6 +257,7 @@ priv fn write_qa_text(
     if res.strict_peak is .Some(sp) { measure_stdout("${strict_peak_summary(sp)}\n")? }
     if res.sync_rep is .Some(sr) { measure_stdout("${sync_report_summary(sr)}\n")? }
     if res.dialogue_snr is .Some(ds) { measure_stdout("${dialogue_snr_summary(ds)}\n")? }
+    if res.dialogue_rep is .Some(dr) { measure_stdout("${dr.summary()}\n")? }
     if res.video_audio is .Some(va) { measure_stdout("${video_audio_summary(va)}\n")? }
 }
 
@@ -268,9 +274,10 @@ priv fn emit_qa_results(opts: QaCliOptions, run: QaRunResults) -> u8
     let loop_ok = match run.loop_rep { .Some(lr) => lr.ok, .None => true }
     let flicker_ok = match run.flicker_rep { .Some(fr) => flicker_passed(fr), .None => true }
     let snr_ok = match run.dialogue_snr { .Some(ds) => ds.passed, .None => true }
+    let dialogue_ok = match run.dialogue_rep { .Some(dr) => dr.passed, .None => true }
     let peak_ok = match run.strict_peak { .Some(sp) => sp.passed, .None => true }
     let video_audio_ok = match run.video_audio { .Some(va) => va.passed, .None => true }
-    let passed = pic_ok && aud_ok && loop_ok && flicker_ok && snr_ok && peak_ok && video_audio_ok
+    let passed = pic_ok && aud_ok && loop_ok && flicker_ok && snr_ok && dialogue_ok && peak_ok && video_audio_ok
     if opts.as_json {
         measure_stdout(format_qa_json(opts, run, passed, pic_out, aud_out))?
     } else {

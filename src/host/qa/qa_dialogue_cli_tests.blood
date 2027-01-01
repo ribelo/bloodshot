@@ -1,0 +1,141 @@
+/// CLI integration tests for `--dialogue-voice` and `--dialogue-intervals` in `qa`.
+namespace bloodshot
+
+test "qa.cli: dialogue-over-bed SNR passes and fails with JSON output and exit codes" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-dialogue")
+        let root = "target/qa-dialogue-test-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let sr = 48000u32
+        let frames = 48000u64
+        let voice_s: Vec<f32> = Vec.filled(frames * 2, 0.0)
+        let bed_s: Vec<f32> = Vec.filled(frames * 2, 0.0)
+        let w_v = std.f64.TAU * 1800.0 / sr.to_f64()
+        let w_b = std.f64.TAU * 220.0 / sr.to_f64()
+        let amp_v = db_to_linear(-14.0).to_f64()
+        let amp_b_lo = db_to_linear(-32.0).to_f64()
+        let amp_b_hi = db_to_linear(-20.0).to_f64()
+        for fi in 0..frames {
+            let bv = if fi >= 24000 { amp_b_hi } else { amp_b_lo }
+            let bs = (bv * std.f64.sin(w_b * fi.to_f64())).to_f32()
+            bed_s[fi * 2] = bs
+            bed_s[fi * 2 + 1] = bs
+            if (fi >= 4800 && fi < 19200) || (fi >= 28800 && fi < 43200) {
+                let vs = (amp_v * std.f64.sin(w_v * fi.to_f64())).to_f32()
+                voice_s[fi * 2] = vs
+                voice_s[fi * 2 + 1] = vs
+            }
+        }
+
+        let voice_wav = std.path.join(root, "voice.wav")
+        let bed_wav = std.path.join(root, "music.wav")
+        write_wav_i16(voice_wav, audio.Buffer { sample_rate: sr, samples: move voice_s })?
+        write_wav_i16(bed_wav, audio.Buffer { sample_rate: sr, samples: move bed_s })?
+
+        let iv_path = std.path.join(root, "words.json")
+        std.sys.Fs.write_atomic(
+            iv_path,
+            "[{\"id\":\"w0\",\"text\":\"clear\",\"start_s\":0.1,\"end_s\":0.4},{\"id\":\"w1\",\"text\":\"masked\",\"start_s\":0.6,\"end_s\":0.9}]",
+        )?
+
+        // Strict 12 dB word bar fails on w1 (+6 dB margin) and exits 1.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_fail = run_qa_cli_args([
+            "--stem", "voice=$voice_wav",
+            "--stem", "music=$bed_wav",
+            "--dialogue-voice", "voice",
+            "--dialogue-intervals", iv_path.clone(),
+            "--dialogue-threshold-db", "12",
+            "--json",
+        ])
+        let out_fail = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_fail == 1u8
+        let doc_fail = std.json.Value.parse_bytes(std.bytes.of_str(out_fail))?
+        assert doc_fail.get_view("passed") is .Some(pv) && pv.as_bool() == .Some(false)
+        let .Some(ds) = doc_fail.get_view("dialogue_intervals") else { assert false }
+        assert ds.get_view("passed") is .Some(dp) && dp.as_bool() == .Some(false)
+        assert ds.get_view("fail_count") is .Some(fc) && fc.as_u64() == .Some(1)
+        assert ds.get_view("integrated_lufs") is .Some(lv) && lv.as_f64() is .Some(lufs) && lufs < 0.0 && lufs > -40.0
+        assert ds.get_view("true_peak_dbtp") is .Some(tpv) && tpv.as_f64() is .Some(tp) && tp < 0.0 && tp > -30.0
+        let .Some(items) = ds.get_view("items") else { assert false }
+        assert items.len() == 2
+        let .Some(it0) = items.at_view(0) else { assert false }
+        assert it0.get_view("id") is .Some(id0) && id0.as_str() == .Some("w0")
+        assert it0.get_view("text") is .Some(t0) && t0.as_str() == .Some("clear")
+        assert it0.get_view("status") is .Some(s0) && s0.as_str() == .Some("pass")
+        let .Some(it1) = items.at_view(1) else { assert false }
+        assert it1.get_view("id") is .Some(id1) && id1.as_str() == .Some("w1")
+        assert it1.get_view("text") is .Some(t1) && t1.as_str() == .Some("masked")
+        assert it1.get_view("status") is .Some(s1) && s1.as_str() == .Some("fail")
+        assert it1.get_view("band_1k_4k_margin_db") is .Some(bm1) && bm1.as_f64().is_some()
+
+        // Selecting only the clean w0 interval passes 12 dB (proving --dialogue-intervals is used,
+        // whereas full-clip evaluation fails 12 dB because of the loud second half).
+        let iv_clean = std.path.join(root, "clean_only.json")
+        std.sys.Fs.write_atomic(iv_clean, "[{\"id\":\"w0\",\"text\":\"clear\",\"start_s\":0.1,\"end_s\":0.4}]")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_clean = run_qa_cli_args([
+            "--stem", "voice=$voice_wav",
+            "--stem", "music=$bed_wav",
+            "--dialogue-voice", "voice",
+            "--dialogue-intervals", iv_clean.clone(),
+            "--dialogue-threshold-db", "12",
+            "--json",
+        ])
+        assert rc_clean == 0u8
+        let doc_clean = std.json.Value.parse_bytes(std.bytes.of_str(std.sys.Stdio.Capture.stdout_text() ?? ""))?
+        assert doc_clean.get_view("dialogue_intervals") is .Some(dsc)
+            && dsc.get_view("items") is .Some(ci) && ci.len() == 1
+
+        // Upstream sliding-window --dialogue/--bed and our --dialogue-voice/--dialogue-intervals
+        // coexist cleanly in one qa --json invocation with distinct top-level keys.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_both = run_qa_cli_args([
+            "--dialogue", voice_wav.clone(),
+            "--bed", bed_wav.clone(),
+            "--stem", "voice=$voice_wav",
+            "--stem", "music=$bed_wav",
+            "--dialogue-voice", "voice",
+            "--dialogue-intervals", iv_clean,
+            "--dialogue-threshold-db", "12",
+            "--json",
+        ])
+        assert rc_both == 0u8
+        let doc_both = std.json.Value.parse_bytes(std.bytes.of_str(std.sys.Stdio.Capture.stdout_text() ?? ""))?
+        assert doc_both.get_view("dialogue_snr").is_some() && doc_both.get_view("dialogue_intervals").is_some()
+
+        // Negative CLI edge cases must exit 2 (usage/validation error):
+        // 1. Out-of-bounds interval on a 1s clip.
+        let iv_oob = std.path.join(root, "oob.json")
+        std.sys.Fs.write_atomic(iv_oob, "[{\"id\":\"late\",\"text\":\"x\",\"start_s\":10.0,\"end_s\":11.0}]")?
+        assert run_qa_cli_args([
+            "--stem", "voice=$voice_wav", "--stem", "music=$bed_wav",
+            "--dialogue-voice", "voice", "--dialogue-intervals", iv_oob, "--json",
+        ]) == 2u8
+        // 2. Single stem (no competing bed).
+        assert run_qa_cli_args([
+            "--stem", "voice=$voice_wav", "--dialogue-voice", "voice", "--json",
+        ]) == 2u8
+        // 3. Orphan dialogue threshold without --dialogue-voice.
+        assert run_qa_cli_args([
+            "--stem", "voice=$voice_wav", "--stem", "music=$bed_wav",
+            "--dialogue-threshold-db", "12", "--json",
+        ]) == 2u8
+        // 4. Out-of-range / overflow thresholds (1e300, 0 dBFS silent floor, negative threshold).
+        assert run_qa_cli_args([
+            "--stem", "voice=$voice_wav", "--stem", "music=$bed_wav",
+            "--dialogue-voice", "voice", "--dialogue-band-db", "1e300", "--json",
+        ]) == 2u8
+        assert run_qa_cli_args([
+            "--stem", "voice=$voice_wav", "--stem", "music=$bed_wav",
+            "--dialogue-voice", "voice", "--dialogue-silent-db", "0", "--json",
+        ]) == 2u8
+        assert run_qa_cli_args([
+            "--stem", "voice=$voice_wav", "--stem", "music=$bed_wav",
+            "--dialogue-voice", "voice", "--dialogue-threshold-db", "-5", "--json",
+        ]) == 2u8
+    }
+}
