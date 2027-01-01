@@ -180,14 +180,13 @@ impl Painter for ViewTelemetryRig {
         stage.fill_polygon(q2, red, 1.0)
         stage.tag_end(v)
 
-        // 7: curved & varied shapes (1 rounded box + 1 flat box + 16-gon circle + 20-gon disc + rounded Surface).
+        // 7: curved & varied shapes (1 rounded box + 1 flat box + 16-gon circle + ShapePath.ellipse + rounded Surface).
         stage.tag_begin(v, "prop:varied_curved")
         let _ = draw_panel(mut v, "v_rbox", ui.Rect.new(400.0, 20.0, 120.0, 70.0), PanelSpec { radius: 14.0, fill: cyan })
         let _ = draw_panel(mut v, "v_fbox", ui.Rect.new(540.0, 20.0, 180.0, 50.0), PanelSpec { fill: gray })
         let circ = regular_ngon(620.0, 200.0, 48.0, 16)
         stage.fill_polygon(circ.view_of(), red, 1.0)
-        let disc = regular_ngon(760.0, 200.0, 36.0, 20)
-        stage.fill_polygon(disc.view_of(), white, 1.0)
+        stage.fill_shape(ShapePath.ellipse(ui.canvas.Pt.new(760.0, 200.0), ui.canvas.Pt.new(108.0, 72.0)), white, 1.0)
         stage.surface(ui.Rect.new(720.0, 340.0, 200.0, 120.0), bloodshot.gpu.Surface.glass(16.0), 1.0)
         stage.tag_end(v)
 

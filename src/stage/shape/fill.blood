@@ -1,0 +1,207 @@
+/// Pure-Blood non-rectangular `ShapePath` filling and nested vector clipping on `Stage`:
+/// `Stage.clip_path_begin` / `Stage.clip_path_end` and `Stage.fill_shape` reuse `ShapePath.merge_paths`
+/// for exact nonzero-winding boolean intersections on curved paths (circles, ellipses, rounded badges,
+/// stars, arbitrary cubic contours) and tessellate the resulting simple rings into seam-free
+/// `Stage.tri` triangles so clipped vector art works identically across Linux `wgpu`, macOS Metal,
+/// `CameraRig`, and `--dump-layout --json`.
+namespace bloodshot
+
+@derive(Copy)
+priv struct ShapeFillCrossing { top: f32, bottom: f32 }
+
+@derive(Copy)
+priv struct ShapeFillHoriz { y: f32, lo: f32, hi: f32 }
+
+@derive(Copy)
+priv struct ShapeFillSloped { y_min: f32, y_max: f32, p0: ui.canvas.Pt, p1: ui.canvas.Pt }
+
+priv fn shape_fill_edge_x(a: ui.canvas.Pt, b: ui.canvas.Pt, y: f32) -> f32 {
+    if y == a.y { return a.x }
+    if y == b.y { return b.x }
+    let t = (y.to_f64() - a.y.to_f64()) / (b.y.to_f64() - a.y.to_f64())
+    (a.x.to_f64() + (b.x.to_f64() - a.x.to_f64()) * t).to_f32()
+}
+
+priv fn shape_fill_exposed(horiz: [ShapeFillHoriz], y: f32, lo: f32, hi: f32) -> bool {
+    let l: u64 = 0
+    let r: u64 = horiz.len
+    while l < r {
+        let m = l + (r - l) / 2
+        if horiz[m].y < y { l = m + 1 } else { r = m }
+    }
+    while l < horiz.len && horiz[l].y == y {
+        if horiz[l].lo > lo { break }
+        if horiz[l].hi >= hi { return true }
+        l += 1
+    }
+    false
+}
+
+/// Tessellates simple, oriented linear rings from `ShapePath.merge_paths` into seam-free
+/// `Stage.tri` triangles, leaving hardware antialiasing on exterior outline edges only.
+priv fn shape_fill_rings_into_stage(rings: ShapePath, ink: ui.Color, alpha: f32, mut st: Stage) {
+    let edges = rings.segments.view_of()
+    if edges.len == 0 { return }
+    let levels: Vec<f32> = Vec.with_capacity(edges.len)
+    let horiz: Vec<ShapeFillHoriz> = []
+    let sloped: Vec<ShapeFillSloped> = Vec.with_capacity(edges.len)
+    for i in 0..edges.len {
+        let a = edges[i].curve.p0
+        let b = edges[i].curve.p1
+        if a == b { continue }
+        levels.push(a.y)
+        levels.push(b.y)
+        if a.y == b.y {
+            horiz.push(ShapeFillHoriz { y: a.y, lo: std.f32.min(a.x, b.x), hi: std.f32.max(a.x, b.x) })
+        } else {
+            sloped.push(ShapeFillSloped { y_min: std.f32.min(a.y, b.y), y_max: std.f32.max(a.y, b.y), p0: a, p1: b })
+        }
+    }
+    if levels.len() < 2 || sloped.len() < 2 { return }
+    levels.sort_unstable_by(|a: f32, b: f32| -> Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    horiz.sort_unstable_by(|a: ShapeFillHoriz, b: ShapeFillHoriz| -> Ordering {
+        if a.y < b.y { .Less }
+        else if a.y > b.y { .Greater }
+        else if a.lo < b.lo { .Less }
+        else if a.lo > b.lo { .Greater }
+        else { .Equal }
+    })
+    sloped.sort_unstable_by(|a: ShapeFillSloped, b: ShapeFillSloped| -> Ordering {
+        if a.y_min < b.y_min { .Less } else if a.y_min > b.y_min { .Greater } else { .Equal }
+    })
+
+    let horiz_v = horiz.view_of()
+    let cuts: Vec<ShapeFillCrossing> = []
+    let active: Vec<ShapeFillSloped> = []
+    let next_edge: u64 = 0
+    for i in 1..levels.len() {
+        let y = levels[i - 1]
+        let z = levels[i]
+        if y == z { continue }
+        let keep: u64 = 0
+        for k in 0..active.len() {
+            if active[k].y_max >= z {
+                active[keep] = active[k]
+                keep += 1
+            }
+        }
+        active.truncate(keep)
+        while next_edge < sloped.len() && sloped[next_edge].y_min <= y {
+            let e = sloped[next_edge]
+            if e.y_max >= z { active.push(e) }
+            next_edge += 1
+        }
+        cuts.clear()
+        for k in 0..active.len() {
+            let e = active[k]
+            cuts.push(ShapeFillCrossing {
+                top: shape_fill_edge_x(e.p0, e.p1, y)
+                bottom: shape_fill_edge_x(e.p0, e.p1, z)
+            })
+        }
+        if cuts.len() % 2 != 0 {
+            st.record_dropped(1)
+            return
+        }
+        cuts.sort_unstable_by(|a: ShapeFillCrossing, b: ShapeFillCrossing| -> Ordering {
+            let x = a.top.to_f64() + a.bottom.to_f64()
+            let u = b.top.to_f64() + b.bottom.to_f64()
+            if x < u { .Less } else if x > u { .Greater } else { .Equal }
+        })
+        for j in 0..(cuts.len() / 2) {
+            let l = cuts[j * 2]
+            let r = cuts[j * 2 + 1]
+            let upper = l.top < r.top
+            let lower = l.bottom < r.bottom
+            if upper {
+                let flags = if lower { ui.engine.TRI_SHARP_CA } else { 0u32 }
+                if !shape_fill_exposed(horiz_v, y, l.top, r.top) { flags = flags | ui.engine.TRI_SHARP_AB }
+                st.tri(ui.engine.tri_solid(l.top, y, r.top, y, r.bottom, z, ink, alpha, ui.engine.NO_CLIP, flags))
+            }
+            if lower {
+                let flags = if upper { ui.engine.TRI_SHARP_AB } else { 0u32 }
+                if !shape_fill_exposed(horiz_v, z, l.bottom, r.bottom) { flags = flags | ui.engine.TRI_SHARP_BC }
+                st.tri(ui.engine.tri_solid(l.top, y, r.bottom, z, l.bottom, z, ink, alpha, ui.engine.NO_CLIP, flags))
+            }
+        }
+    }
+}
+
+/// Pushes a non-rectangular `ShapePath` clip mask (circle, ellipse, rounded rect, star, or
+/// arbitrary cubic contour) onto `st`. Subsequent `Stage.fill_shape` and `Stage.fill_polygon`
+/// draws are intersected with the active mask until the matching `Stage.clip_path_end`. Nested
+/// calls intersect with the enclosing mask; invalid paths fail closed (empty mask + `Stage.dropped`).
+pub fn Stage.clip_path_begin(mut st: Stage, path: ShapePath) {
+    if st.clip_paths.len() >= STAGE_MAX_CLIP_PATHS {
+        st.record_dropped(1)
+        st.clip_paths.push(ShapePath.new())
+        return
+    }
+    if path.contours.len() == 0 {
+        st.clip_paths.push(ShapePath.new())
+        return
+    }
+    let next = if st.clip_paths.len() == 0 {
+        try { path.merge_paths(ShapePath.new(), MergeMode.Union)? } catch {
+            MergeError.Coordinates | MergeError.Complexity | MergeError.Topology => {
+                st.record_dropped(1)
+                ShapePath.new()
+            }
+        }
+    } else {
+        let top = st.clip_paths[st.clip_paths.len() - 1]
+        if top.contours.len() == 0 {
+            ShapePath.new()
+        } else {
+            try { top.merge_paths(path, MergeMode.Intersection)? } catch {
+                MergeError.Coordinates | MergeError.Complexity | MergeError.Topology => {
+                    st.record_dropped(1)
+                    ShapePath.new()
+                }
+            }
+        }
+    }
+    st.clip_paths.push(move next)
+}
+
+/// Pops the most recent `ShapePath` clip mask pushed by `Stage.clip_path_begin` (no-op when empty).
+pub fn Stage.clip_path_end(mut st: Stage) {
+    let _ = try { st.clip_paths.pop()? } catch { std.NotFound { .. } => ShapePath.new() }
+}
+
+/// Fills an arbitrary closed or curved `ShapePath` (including concave contours and holes) with a
+/// solid linear-P3 color, intersecting it with the active `Stage.clip_path_begin` mask when set.
+pub fn Stage.fill_shape(mut st: Stage, path: ShapePath, ink: ui.Color, alpha: f32) {
+    let a = ui.clamp01(alpha)
+    if a <= 0.001 || path.contours.len() == 0 { return }
+    let rings = if st.clip_paths.len() > 0 {
+        let clip = st.clip_paths[st.clip_paths.len() - 1]
+        if clip.contours.len() == 0 { return }
+        try { path.merge_paths(clip, MergeMode.Intersection)? } catch {
+            MergeError.Coordinates | MergeError.Complexity | MergeError.Topology => {
+                st.record_dropped(1)
+                return
+            }
+        }
+    } else {
+        try { path.merge_paths(ShapePath.new(), MergeMode.Union)? } catch {
+            MergeError.Coordinates | MergeError.Complexity | MergeError.Topology => {
+                st.record_dropped(1)
+                return
+            }
+        }
+    }
+    let lo = st.tris.len()
+    shape_fill_rings_into_stage(rings, ink, a, mut st)
+    st.record_tri_group(lo, st.tris.len())
+}
+
+priv fn stage_fill_polygon_via_clip(mut st: Stage, pts: [ui.canvas.Pt], ink: ui.Color, alpha: f32) {
+    let p = ShapePath.new()
+    p.move_to(pts[0])
+    for i in 1..pts.len { p.line_to(pts[i]) }
+    p.close()
+    st.fill_shape(p, ink, alpha)
+}

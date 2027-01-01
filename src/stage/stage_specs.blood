@@ -344,7 +344,9 @@ test "bloodshot.widgets.tri: fill_quad_gradient and fill_polygon emit zero-alloc
         ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(40.0, 0.0),
         ui.canvas.Pt.new(40.0, 40.0), ui.canvas.Pt.new(0.0, 40.0),
     ]
+    let allocs0 = std.perf.heap_allocs()
     st.fill_polygon(tri_pts, c0, 0.8)
+    assert std.perf.heap_allocs() == allocs0
     st.compose_lights(bloodshot.gpu.LayerPass.All, mut fb)
     assert fb.tris.len() == 4u64
 }

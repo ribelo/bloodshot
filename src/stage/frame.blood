@@ -19,6 +19,8 @@ pub const STAGE_MAX_MASKS: u64 = 64
 pub const STAGE_MAX_TAGS: u64 = 128
 /// Maximum atomic multi-triangle group spans recorded per frame (`Stage.tri_groups`); overflow increments `Stage.dropped`.
 pub const STAGE_MAX_TRI_GROUPS: u64 = 1024
+/// Maximum nested `Stage.clip_path_begin` spans active simultaneously; overflow increments `Stage.dropped`.
+pub const STAGE_MAX_CLIP_PATHS: u64 = 16
 
 /// Named semantic group span over slab nodes `[node_lo, node_hi)`, stage triangles
 /// `[tri_lo, tri_hi)`, and shader stamps `[shader_lo, shader_hi)` emitted as `views` in `--dump-layout --json`.
@@ -144,6 +146,8 @@ pub struct Stage {
     priv tag_stack: Vec<u64>
     /// Atomic triangle-group spans within `tris` for `--dump-layout` curve/bucket accounting.
     pub tri_groups: Vec<TriSpan>
+    /// Active non-rectangular `ShapePath` clip stack (`Stage.clip_path_begin` / `clip_path_end`).
+    priv clip_paths: Vec<ShapePath>
     pub particle_queue: ParticleQueue
     pub puppets: PuppetQueue
 }
@@ -198,6 +202,7 @@ pub fn Stage.for_spec(move tl: CompiledTimeline, spec: CanvasSpec) -> Stage {
         semantic_tags: Vec.with_capacity(STAGE_MAX_TAGS)
         tag_stack: Vec.with_capacity(16)
         tri_groups: Vec.with_capacity(STAGE_MAX_TRI_GROUPS)
+        clip_paths: Vec.with_capacity(8)
         particle_queue: ParticleQueue.new()
         puppets: PuppetQueue { solved: std.buf.new<RigPoint>() }
     }
@@ -249,6 +254,7 @@ pub fn Stage.begin(mut st: Stage) {
     st.semantic_tags.clear()
     st.tag_stack.clear()
     st.tri_groups.clear()
+    st.clip_paths.clear()
     st.particle_queue.clear()
     st.puppets.clear()
 }
@@ -522,10 +528,16 @@ pub fn Stage.fill_quad_gradient(
     st.record_tri_group(lo, st.tris.len())
 }
 
-/// Fills a convex polygon (`pts.len >= 3`) with a solid linear-P3 color via a seam-free triangle fan.
+/// Fills a polygon (`pts.len >= 3`) with a solid linear-P3 color. When no `Stage.clip_path_begin`
+/// mask is active, emits a zero-alloc seam-free convex triangle fan; when a `ShapePath` clip mask
+/// is active, clips the polygon cleanly against the curved mask via nonzero-winding intersection.
 pub fn Stage.fill_polygon(mut st: Stage, pts: [ui.canvas.Pt], ink: ui.Color, alpha: f32) {
     let a = ui.clamp01(alpha)
     if pts.len < 3 || a <= 0.001 { return }
+    if !st.clip_paths.is_empty() {
+        stage_fill_polygon_via_clip(mut st, pts, ink, a)
+        return
+    }
     let lo = st.tris.len()
     let p0 = pts[0]
     let last = pts.len - 2

@@ -1,0 +1,134 @@
+/// End-to-end headless GPU pixel-verification tests on Linux `wgpu` (and macOS Metal) for:
+/// 1. `Stage.clip_path_begin` / `Stage.clip_path_end` clipping `Stage.fill_polygon` flag stripes
+///    to a circular `ShapePath` (plus clipped `SemanticTag` bounds in `--dump-layout --json`).
+/// 2. `LayerEffect.mask` (`MaskShape.Ellipse`) raster masking of a pre-comp layer.
+namespace bloodshot
+
+priv const CLIP_GPU_W: u32 = 256u32
+priv const CLIP_GPU_H: u32 = 256u32
+
+@derive(Copy)
+priv struct CountryballClipRig {
+    use_layer_mask: bool
+}
+
+impl Painter for CountryballClipRig {
+    fn draw(r: CountryballClipRig, _s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let cx = 128.0f32
+        let cy = 128.0f32
+        let rad = 72.0f32
+        let top_stripe: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(20.0, 20.0), ui.canvas.Pt.new(236.0, 20.0),
+            ui.canvas.Pt.new(236.0, cy), ui.canvas.Pt.new(20.0, cy),
+        ]
+        let bot_stripe: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(20.0, cy), ui.canvas.Pt.new(236.0, cy),
+            ui.canvas.Pt.new(236.0, 236.0), ui.canvas.Pt.new(20.0, 236.0),
+        ]
+        let white = ui.Color.srgb(245u8, 245u8, 245u8, 1.0)
+        let red = ui.Color.srgb(212u8, 33u8, 61u8, 1.0)
+
+        if r.use_layer_mask {
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+            let _ = stage.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+                shape: .Ellipse
+                center_x_px: cx
+                center_y_px: cy
+                half_width_px: rad
+                half_height_px: rad
+            }))
+            stage.fill_polygon(top_stripe, white, 1.0)
+            stage.fill_polygon(bot_stripe, red, 1.0)
+            stage.layer_end(v)
+        } else {
+            let ball = ShapePath.ellipse(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(rad * 2.0, rad * 2.0))
+            stage.tag_begin(v, "actor:poland")
+            stage.clip_path_begin(ball)
+            stage.fill_polygon(top_stripe, white, 1.0)
+            stage.fill_polygon(bot_stripe, red, 1.0)
+            stage.clip_path_end()
+            stage.tag_end(v)
+        }
+        v.end(move root)
+    }
+}
+
+priv fn bgra_at(pixels: buf<u8>, x: u64, y: u64) -> [u8; 4] {
+    let o = (y * CLIP_GPU_W.to_u64() + x) * 4
+    [
+        std.buf.get<u8>(pixels, o),
+        std.buf.get<u8>(pixels, o + 1),
+        std.buf.get<u8>(pixels, o + 2),
+        std.buf.get<u8>(pixels, o + 3),
+    ]
+}
+
+priv fn render_clip_rig(use_layer_mask: bool) -> (buf<u8>, str)
+    needs { ui.WindowHost, Host, TextHost } fails { Error } {
+    let base = CanvasSpec.hd1080p60()
+    let spec = CanvasSpec {
+        scale: BackingScale.OneX
+        ..base.with_size_px(EvenPx(CLIP_GPU_W), EvenPx(CLIP_GPU_H))
+    }
+    let dur = ms(100)
+    let scene = Scene {
+        title: "ShapeClipGpuTest"
+        spec
+        duration_ns: dur
+        tl: CompiledTimeline.empty(dur)
+        rig: CountryballClipRig { use_layer_mask }
+        camera: .None
+        cuts: []
+        audio: []
+        auto_glide: false
+    }
+    let dump = dump_layout_json(scene, spec, 0, SfText {})
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    defer sh.close()
+    let h = EvalHarness.new(scene)
+    h.frame(scene, 0)
+    let lx = PostScratch.new()
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+    (pixels, dump)
+}
+
+test "bloodshot.gpu: circular ShapePath clip and LayerEffect.mask render clean curved countryball on wgpu" {
+    provide { ui.WindowHost, Host, TextHost } {
+        // 1. Pure vector ShapePath clip via Stage.clip_path_begin + Stage.fill_polygon.
+        let (vec_px, dump) = render_clip_rig(false)?
+        // Top half inside circle (128, 92): crisp white (B, G, R > 230).
+        let top_in = bgra_at(vec_px, 128, 92)
+        assert top_in[0] > 230u8 && top_in[1] > 230u8 && top_in[2] > 230u8
+        // Bottom half inside circle (128, 164): crisp crimson red (R > 195, G < 50, B < 75).
+        let bot_in = bgra_at(vec_px, 128, 164)
+        assert bot_in[2] > 195u8 && bot_in[1] < 50u8 && bot_in[0] < 75u8
+        // Corner inside the oversized stripe rect (64, 64) at dist=90.5 > r=72 MUST stay dark background.
+        let corner_out = bgra_at(vec_px, 64, 64)
+        assert corner_out[2] < 35u8 && corner_out[1] < 35u8 && corner_out[0] < 45u8
+        let bot_corner_out = bgra_at(vec_px, 192, 192)
+        assert bot_corner_out[2] < 35u8 && bot_corner_out[1] < 35u8 && bot_corner_out[0] < 45u8
+
+        // --dump-layout --json reports clipped circle bounds [56..200, 56..200] (144x144), not oversized [20..236].
+        let doc = std.json.Value.parse_bytes(std.bytes.of_str(dump))?
+        let .Some(views) = doc.get_view("views") else { assert false }
+        let .Some(actor) = views.at_view(0) else { assert false }
+        assert actor.get_view("name") is .Some(nm) && nm.as_str() == .Some("actor:poland")
+        let .Some(bounds) = actor.get_view("bounds") else { assert false }
+        assert bounds.get_view("x") is .Some(bx) && bx.as_f64() is .Some(bxv) && (bxv - 56.0).abs() < 1.0
+        assert bounds.get_view("y") is .Some(by) && by.as_f64() is .Some(byv) && (byv - 56.0).abs() < 1.0
+        assert bounds.get_view("w") is .Some(bw) && bw.as_f64() is .Some(bwv) && (bwv - 144.0).abs() < 1.0
+        assert bounds.get_view("h") is .Some(bh) && bh.as_f64() is .Some(bhv) && (bhv - 144.0).abs() < 1.0
+
+        // 2. Raster LayerEffect.mask(Mask { shape: .Ellipse }) also works identically on Linux wgpu.
+        let (mask_px, _) = render_clip_rig(true)?
+        let m_top = bgra_at(mask_px, 128, 92)
+        assert m_top[0] > 230u8 && m_top[1] > 230u8 && m_top[2] > 230u8
+        let m_bot = bgra_at(mask_px, 128, 164)
+        assert m_bot[2] > 195u8 && m_bot[1] < 50u8 && m_bot[0] < 75u8
+        let m_out = bgra_at(mask_px, 64, 64)
+        assert m_out[2] < 35u8 && m_out[1] < 35u8 && m_out[0] < 45u8
+    }
+}

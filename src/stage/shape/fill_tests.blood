@@ -1,0 +1,134 @@
+/// Pure-Blood unit tests for `Stage.fill_shape`, `Stage.clip_path_begin` / `Stage.clip_path_end`,
+/// and clipped `Stage.fill_polygon` (including curved circular countryball flags & nested clips).
+namespace bloodshot
+
+priv fn tri_bounds_and_max_radius(tris: [ui.engine.TriInst], cx: f32, cy: f32) -> (f32, f32, f32, f32, f32) {
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = -std.f32.INFINITY
+    let y1 = -std.f32.INFINITY
+    let max_r: f32 = 0.0
+    for i in 0..tris.len {
+        let vs: [[f32; 2]; 3] = [
+            std.simd.f32x2.to_array(tris[i].a),
+            std.simd.f32x2.to_array(tris[i].b),
+            std.simd.f32x2.to_array(tris[i].c),
+        ]
+        for k in 0..3 {
+            let px = vs[k][0]
+            let py = vs[k][1]
+            if px < x0 { x0 = px }
+            if py < y0 { y0 = py }
+            if px > x1 { x1 = px }
+            if py > y1 { y1 = py }
+            let dx = px - cx
+            let dy = py - cy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > max_r { max_r = d }
+        }
+    }
+    (x0, y0, x1, y1, max_r)
+}
+
+test "stage.shape.fill: fill_shape tessellates circle and donut with exact bounds and zero dropped" {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: 0 })
+    let ink = ui.Color.srgb(220u8, 40u8, 50u8, 1.0)
+    let cx = 200.0f32
+    let cy = 150.0f32
+    let rad = 60.0f32
+    let circle = ShapePath.ellipse(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(rad * 2.0, rad * 2.0))
+    st.fill_shape(circle, ink, 1.0)
+    assert st.dropped == 0 && st.tris.len() >= 16
+    let (x0, y0, x1, y1, max_r) = tri_bounds_and_max_radius(st.tris.view_of(), cx, cy)
+    assert (x0 - (cx - rad)).abs() < 0.25 && (x1 - (cx + rad)).abs() < 0.25
+    assert (y0 - (cy - rad)).abs() < 0.25 && (y1 - (cy + rad)).abs() < 0.25
+    assert max_r <= rad + 0.1
+
+    // Ring / donut (outer minus inner): triangles cover the annulus while leaving center hole empty.
+    st.begin()
+    let outer = ShapePath.ellipse(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(120.0, 120.0))
+    let inner = ShapePath.ellipse(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(60.0, 60.0))
+    let ring = outer.merge_paths(inner, MergeMode.Difference)?
+    st.fill_shape(ring, ink, 1.0)
+    assert st.dropped == 0 && st.tris.len() >= 16
+    // Check no emitted triangle contains the center (cx, cy).
+    for i in 0..st.tris.len() {
+        let a = std.simd.f32x2.to_array(st.tris[i].a)
+        let b = std.simd.f32x2.to_array(st.tris[i].b)
+        let c = std.simd.f32x2.to_array(st.tris[i].c)
+        let denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        if denom.abs() <= 1.0e-6 { continue }
+        let w0 = ((b[1] - c[1]) * (cx - c[0]) + (c[0] - b[0]) * (cy - c[1])) / denom
+        let w1 = ((c[1] - a[1]) * (cx - c[0]) + (a[0] - c[0]) * (cy - c[1])) / denom
+        let w2 = 1.0 - w0 - w1
+        assert !(w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+    }
+}
+
+test "stage.shape.fill: clip_path_begin clips fill_polygon flag stripes strictly inside circle and restores after clip_path_end" {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: 0 })
+    let cx = 480.0f32
+    let cy = 270.0f32
+    let rad = 90.0f32
+    let ball = ShapePath.ellipse(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(rad * 2.0, rad * 2.0))
+    let white = ui.Color.srgb(245u8, 245u8, 245u8, 1.0)
+    let red = ui.Color.srgb(212u8, 33u8, 61u8, 1.0)
+
+    // Oversized rectangular stripes spanning [300..660] clipped to a radius-90 circle at (480, 270).
+    let top_stripe: [ui.canvas.Pt; 4] = [
+        ui.canvas.Pt.new(300.0, 100.0), ui.canvas.Pt.new(660.0, 100.0),
+        ui.canvas.Pt.new(660.0, cy), ui.canvas.Pt.new(300.0, cy),
+    ]
+    let bot_stripe: [ui.canvas.Pt; 4] = [
+        ui.canvas.Pt.new(300.0, cy), ui.canvas.Pt.new(660.0, cy),
+        ui.canvas.Pt.new(660.0, 440.0), ui.canvas.Pt.new(300.0, 440.0),
+    ]
+    // Completely outside stripe: must emit 0 triangles and 0 dropped.
+    let outside: [ui.canvas.Pt; 4] = [
+        ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(80.0, 10.0),
+        ui.canvas.Pt.new(80.0, 80.0), ui.canvas.Pt.new(10.0, 80.0),
+    ]
+
+    st.clip_path_begin(ball)
+    st.fill_polygon(top_stripe, white, 1.0)
+    let after_top = st.tris.len()
+    assert after_top >= 8 && st.dropped == 0
+    let (tx0, ty0, tx1, ty1, tr) = tri_bounds_and_max_radius(st.tris.view_of()[0..after_top], cx, cy)
+    assert (tx0 - (cx - rad)).abs() < 0.25 && (tx1 - (cx + rad)).abs() < 0.25
+    assert (ty0 - (cy - rad)).abs() < 0.25 && (ty1 - cy).abs() < 0.25
+    assert tr <= rad + 0.1
+
+    st.fill_polygon(bot_stripe, red, 1.0)
+    let after_bot = st.tris.len()
+    assert after_bot > after_top && st.dropped == 0
+    let (bx0, by0, bx1, by1, br) = tri_bounds_and_max_radius(st.tris.view_of()[after_top..after_bot], cx, cy)
+    assert (bx0 - (cx - rad)).abs() < 0.25 && (bx1 - (cx + rad)).abs() < 0.25
+    assert (by0 - cy).abs() < 0.25 && (by1 - (cy + rad)).abs() < 0.25
+    assert br <= rad + 0.1
+
+    st.fill_polygon(outside, red, 1.0)
+    assert st.tris.len() == after_bot && st.dropped == 0
+
+    // Nested clip intersection: intersecting with a right-half box restricts triangles to x >= cx.
+    let right_half = ShapePath.rectangle(ui.canvas.Pt.new(cx + rad * 0.5, cy), ui.canvas.Pt.new(rad, rad * 2.0), 0.0)
+    st.clip_path_begin(right_half)
+    st.fill_polygon(top_stripe, white, 1.0)
+    let after_nested = st.tris.len()
+    assert after_nested > after_bot && st.dropped == 0
+    let (nx0, _, nx1, _, nr) = tri_bounds_and_max_radius(st.tris.view_of()[after_bot..after_nested], cx, cy)
+    assert nx0 >= cx - 0.1 && (nx1 - (cx + rad)).abs() < 0.25 && nr <= rad + 0.1
+
+    // Disjoint nested clip emits zero triangles without leaking parent clip.
+    let far_clip = ShapePath.rectangle(ui.canvas.Pt.new(50.0, 50.0), ui.canvas.Pt.new(20.0, 20.0), 0.0)
+    st.clip_path_begin(far_clip)
+    st.fill_polygon(top_stripe, white, 1.0)
+    assert st.tris.len() == after_nested && st.dropped == 0
+    st.clip_path_end()
+    st.clip_path_end()
+    st.clip_path_end()
+
+    // After closing all clip spans, Stage.fill_polygon returns to fast 2-triangle unclipped quad fan.
+    let before_unclipped = st.tris.len()
+    st.fill_polygon(outside, red, 1.0)
+    assert st.tris.len() == before_unclipped + 2 && st.dropped == 0
+}
