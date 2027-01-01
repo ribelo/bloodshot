@@ -97,22 +97,22 @@ Then run:
 ./target/celadon --still target/cup.png --at f57
 ```
 
-This builds [Celadon](src/examples/flagship/celadon.blood) — a 193-line 3D path-traced
+This builds [Celadon](examples/flagship/celadon.blood) — a 193-line 3D path-traced
 study of a turned ceramic cup with depth of field, live `--set` parameters, and GLB
 export — and renders a single 1080p frame to `target/cup.png`. Run
 `./scripts/bloodshot render celadon` for the full 2-second 1080p60 film, or
 `./scripts/bloodshot render copper_relay` for a minimal 2.5-second 2D-and-audio starter
-([Copper Relay](src/examples/flagship/copper_relay.blood)). See the
+([Copper Relay](examples/flagship/copper_relay.blood)). See the
 [first-film guide](skills/bloodshot/references/first-film.md) to write your own.
 
-[Setup](docs/setup.md) installs the pinned Blood toolchain ([scripts/BLOOD_SHA](scripts/BLOOD_SHA))
-locally via [install-toolchain.sh](scripts/install-toolchain.sh) for `macos-arm64`,
+[Setup](docs/setup.md) installs the pinned Blood toolchain ([package.lock](package.lock))
+locally via [ci-install-blood.sh](scripts/ci-install-blood.sh) for `macos-arm64`,
 `linux-x86_64`, and `linux-arm64`. To build the standalone CLI locally, see the
 [standalone CLI section](docs/setup.md#standalone-cli-macos-arm64-and-linux-x86_64).
 
 ## Model and light in 3D
 
-From [Celadon](src/examples/flagship/celadon.blood), assign an OpenPBR ceramic glaze
+From [Celadon](examples/flagship/celadon.blood), assign an OpenPBR ceramic glaze
 to a revolved cup mesh and place it in the scene:
 
 ```blood

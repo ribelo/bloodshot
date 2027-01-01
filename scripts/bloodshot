@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Agent-first CLI wrapper for bloodshot:
-#   ./scripts/bloodshot setup [--no-pkg] [--no-oidn]
+#   ./scripts/bloodshot setup [--no-fetch] [--no-oidn]
 #   ./scripts/bloodshot check
 #   ./scripts/bloodshot lint [--check]
 #   ./scripts/bloodshot dag
@@ -19,7 +19,6 @@
 #   ./scripts/bloodshot lab <a.mp4> <b.mp4> <out.mp4>
 #   ./scripts/bloodshot frames <movie.mp4> --at f180 --out frame.png [--json]
 #   ./scripts/bloodshot audio <input> --out <file.wav> [--stream N] [--from T] [--to T] [--rate HZ] [--mono]
-#   ./scripts/bloodshot sync
 #
 # On Windows, scripts\bloodshot.cmd is the entry point: it finds Git Bash and runs this same
 # script with the checkout's target\win toolchain (compiler, ffmpeg, wgpu) first on
@@ -29,9 +28,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# The film folders under src/examples/, in the order `list` prints them. The leaf batch of
-# src/package.blood includes "src/examples/**/*.blood" so empty groups and multi-file film
-# subfolders work without manifest edits; `check` validates the folders and layout.
+# The film folders under examples/, in the order `list` prints them.
 EXAMPLE_GROUPS=(flagship bgrep hex studies)
 
 # shellcheck source=scripts/lib/env.sh
@@ -57,63 +54,26 @@ case "$cmd" in
       esac
     done
     set -- ${_setup_args[@]+"${_setup_args[@]}"}
-    if [[ $WINDOWS == 1 ]]; then
-      for _arg in "$@"; do
-        case "$_arg" in
-          -h|--help) exec "$ROOT/scripts/install-toolchain.sh" "$@" ;;
-        esac
-      done
-      "$ROOT/scripts/install-toolchain.sh" "$@"
-      _ps=""
-      if command -v pwsh.exe >/dev/null 2>&1; then
-        _ps="pwsh.exe"
-      elif command -v powershell.exe >/dev/null 2>&1; then
-        _ps="powershell.exe"
-      else
-        _win_dir="${WINDIR:-${windir:-C:\\Windows}}"
-        _ps="$(cygpath -u "$_win_dir")/System32/WindowsPowerShell/v1.0/powershell.exe"
-      fi
-      _pin="$(tr -d '[:space:]' < "$ROOT/scripts/BLOOD_SHA")"
-      _tc="$ROOT/.toolchain/blood-0.0.30-${_pin:0:9}"
-      _ps_args=(-NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$ROOT/scripts/windows-setup.ps1")")
-      if [[ -n "${_BS_CALLER_BLOOD_BIN:-}" ]]; then
-        _ps_args+=(-BloodSource "$(cygpath -w "$_BS_CALLER_BLOOD_BIN" 2>/dev/null || printf '%s' "$_BS_CALLER_BLOOD_BIN")")
-      else
-        _ps_args+=(-BloodSource "$(cygpath -w "$_tc/bin/blood.exe")")
-      fi
-      if [[ -n "${_BS_CALLER_BLOOD_STD_STORE:-}" ]]; then
-        _ps_args+=(-StdStore "$(cygpath -w "$_BS_CALLER_BLOOD_STD_STORE" 2>/dev/null || printf '%s' "$_BS_CALLER_BLOOD_STD_STORE")")
-      elif [[ -z "${_BS_CALLER_BLOOD_BIN:-}" ]]; then
-        _ps_args+=(-StdStore "$(cygpath -w "$_tc/share/blood/std-store")")
-      else
-        unset BLOOD_STD_STORE
-        _ps_args+=(-StdStore '')
-      fi
-      for _arg in "$@"; do
-        [[ "$_arg" == "--no-pkg" ]] && _ps_args+=(-NoPkg)
-      done
-      exec "$_ps" "${_ps_args[@]}"
-    fi
     if [[ $OSTYPE == linux* ]]; then
       for _arg in "$@"; do
         case "$_arg" in
-          -h|--help) exec "$ROOT/scripts/install-toolchain.sh" "$@" ;;
+          -h|--help) exec "$ROOT/scripts/ci-install-blood.sh" "$@" ;;
         esac
       done
-      "$ROOT/scripts/install-toolchain.sh" "$@"
+      "$ROOT/scripts/ci-install-blood.sh" "$@"
       check_linux_build_deps
       exit $?
     fi
     for _arg in "$@"; do
       case "$_arg" in
         -h|--help)
-          "$ROOT/scripts/install-toolchain.sh" "$@"
+          "$ROOT/scripts/ci-install-blood.sh" "$@"
           echo "On macOS arm64, setup also installs Metal-enabled OIDN (skip with --no-oidn or BLOODSHOT_SKIP_OIDN=1)."
           exit 0
           ;;
       esac
     done
-    "$ROOT/scripts/install-toolchain.sh" "$@"
+    "$ROOT/scripts/ci-install-blood.sh" "$@"
     if [[ $_skip_oidn == 0 && "$(uname -sm)" == "Darwin arm64" ]]; then
       (
         # Re-resolve after install-toolchain.sh so an unset or empty caller override
@@ -138,7 +98,7 @@ case "$cmd" in
     ;;
   project)
     export BLOODSHOT_ROOT="${BLOODSHOT_ROOT:-${BLOODSHOT_NATIVE_ROOT:-$ROOT}}"
-    build_if_needed src/cli/project.blood
+    build_if_needed cli/project.blood
     exec "$EXAMPLE_BIN" "$@"
     ;;
   warmup)
@@ -163,7 +123,7 @@ case "$cmd" in
   _project-render)
     # `bloodshot pictures` draws with the binary it already built, which holds the same renderer.
     if [[ -n "${BLOODSHOT_PROJECT_HOST:-}" && "$*" != --build-only ]]; then exec "$BLOODSHOT_PROJECT_HOST" "$@"; fi
-    build_if_needed src/cli/project_render.blood
+    build_if_needed cli/project_render.blood
     if [[ $# == 1 && "$1" == --build-only ]]; then exit 0; fi
     exec "$EXAMPLE_BIN" "$@"
     ;;
@@ -186,7 +146,7 @@ case "$cmd" in
       check_lexicon
       check_md_links
     else
-      (cd "$ROOT" && "$BLOOD" lint src/ "$@")
+      (cd "$ROOT" && "$BLOOD" lint src/ cli/ examples/ "$@")
     fi
     ;;
   frames)
@@ -229,7 +189,7 @@ case "$cmd" in
     check_examples_layout
 
     step "load + type-check"
-    (cd "$ROOT" && lock_compiler && "$BLOOD" load . && "$BLOOD" check src/ && "$BLOOD" check tools/)
+    (cd "$ROOT" && lock_compiler && "$BLOOD" check .)
 
     step "batch docs parity"
     check_batch_docs
@@ -322,31 +282,31 @@ case "$cmd" in
     run_inspect_or_frame "$@"
     ;;
   audio)
-    build_if_needed src/cli/audio.blood "$ROOT/target/.bin"
+    build_if_needed cli/audio.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   qa)
-    build_if_needed src/cli/qa.blood "$ROOT/target/.bin"
+    build_if_needed cli/qa.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   sheet)
-    build_if_needed src/cli/sheet.blood "$ROOT/target/.bin"
+    build_if_needed cli/sheet.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   image)
-    build_if_needed src/cli/sheet.blood "$ROOT/target/.bin"
+    build_if_needed cli/sheet.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" image "$@"
     ;;
   probe)
-    build_if_needed src/cli/probe.blood "$ROOT/target/.bin"
+    build_if_needed cli/probe.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   daylight)
-    build_if_needed src/cli/sky_meter.blood "$ROOT/target/.bin"
+    build_if_needed cli/sky_meter.blood "$ROOT/target/.bin"
     "$EXAMPLE_BIN" "$@"
     ;;
   movie)
-    build_if_needed src/cli/movie.blood "$ROOT/target/.bin"
+    build_if_needed cli/movie.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   scout)
@@ -371,16 +331,13 @@ case "$cmd" in
   render)
     run_render "$@"
     ;;
-  sync)
-    exec "$ROOT/scripts/sync-upstream.sh" "$@"
-    ;;
   help|--help|-h)
     cat <<'USAGE'
 bloodshot agent CLI
 Windows: scripts\bloodshot.cmd <command> runs these same commands through Git Bash.
 
 Setup
-  ./scripts/bloodshot setup [--no-pkg] [--no-oidn]  Install pinned Blood, workspace packages, and (on macOS arm64) Metal-enabled OIDN
+  ./scripts/bloodshot setup [--no-fetch] [--no-oidn]  Install pinned Blood, fetch package.lock dependencies, and (on macOS arm64) OIDN
 
 Projects (JSON replies; edit without recompiling)
   ./scripts/bloodshot warmup                      Prepare project and tracking hosts for BLOODSHOT_PREBUILT_ONLY=1
@@ -408,7 +365,7 @@ Gate
   ./scripts/bloodshot test [--only PAT] [flags]   Run every src/**/*.blood with test blocks (or the named files)
   ./scripts/bloodshot pictures [NAME...] [--approve]  Compare the engine's check pictures with the approved ones (Mac)
 
-Films (<example> is a short name, whichever folder of src/examples/ holds it)
+Films (<example> is a short name, whichever folder of examples/ holds it)
   ./scripts/bloodshot list [folder] [--names]     Every film by folder, one line each
   ./scripts/bloodshot build <example>             Compile it -> target/<example>
   ./scripts/bloodshot verify <example> [--json] [--fail-fast]  Build if needed + run CPU verifier

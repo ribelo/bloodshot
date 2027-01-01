@@ -10,14 +10,17 @@ if [[ -f "$ROOT/scripts/lib/checks_native.sh" ]]; then
   source "$ROOT/scripts/lib/checks_native.sh"
 fi
 
-# Films live under src/examples/<group>/<film>.blood (single-file) or
-# src/examples/<group>/<film>/main.blood plus sibling or nested *.blood helpers
-# (multi-file, e.g. src/examples/<group>/<film>/<subdir>/*.blood), under a short
+# Films live under examples/<group>/<film>.blood (single-file) or
+# examples/<group>/<film>/main.blood plus sibling or nested *.blood helpers
+# (multi-file, e.g. examples/<group>/<film>/<subdir>/*.blood), under a short
 # name no other film has.
 check_examples_layout() {
-  local bad=0 f g k rel rest sub film known dupes has_rec=0
+  local bad=0 f g k rel rest sub film known dupes
   while IFS= read -r f; do
-    rel="${f#"$ROOT"/src/examples/}"
+    rel="${f#"$ROOT"/examples/}"
+    if [[ "$rel" == "package.blood" || "$rel" == "bloodshot_tests.blood" ]]; then
+      continue
+    fi
     if [[ "$rel" == */* ]]; then
       rest="${rel#*/}"
       if [[ "$rest" != */* ]]; then
@@ -26,51 +29,31 @@ check_examples_layout() {
       g="${rel%%/*}"
       film="${rest%%/*}"
       sub="${rest#*/}"
-      if [[ ! -f "$ROOT/src/examples/$g/$film/main.blood" ]]; then
-        echo "layout: src/examples/$g/$film/ is missing main.blood (required for multi-file films)" >&2
+      if [[ ! -f "$ROOT/examples/$g/$film/main.blood" ]]; then
+        echo "layout: examples/$g/$film/ is missing main.blood (required for multi-file films)" >&2
         bad=1
         continue
       fi
       if [[ "$sub" == */main.blood ]]; then
-        echo "layout: ${f#"$ROOT"/}: main.blood belongs only at the film root src/examples/$g/$film/main.blood" >&2
+        echo "layout: ${f#"$ROOT"/}: main.blood belongs only at the film root examples/$g/$film/main.blood" >&2
         bad=1
         continue
       fi
       continue
     fi
-    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/<film>.blood or src/examples/<folder>/<film>/**/*.blood (folders: ${EXAMPLE_GROUPS[*]})" >&2
+    echo "layout: ${f#"$ROOT"/} must sit in examples/<folder>/<film>.blood or examples/<folder>/<film>/**/*.blood (folders: ${EXAMPLE_GROUPS[*]})" >&2
     bad=1
-  done < <(if [[ -d "$ROOT/src/examples" ]]; then find "$ROOT/src/examples" -type f -name '*.blood' | LC_ALL=C sort; fi)
-  for f in "$ROOT"/src/examples/*/; do
+  done < <(if [[ -d "$ROOT/examples" ]]; then find "$ROOT/examples" -type f -name '*.blood' | LC_ALL=C sort; fi)
+  for f in "$ROOT"/examples/*/; do
     [[ -d "$f" ]] || continue
     g="$(basename "$f")"
     known=0
     for k in "${EXAMPLE_GROUPS[@]}"; do [[ "$k" == "$g" ]] && known=1; done
     if [[ $known -eq 0 ]]; then
-      echo "layout: src/examples/$g/ is not in EXAMPLE_GROUPS in scripts/bloodshot (${EXAMPLE_GROUPS[*]})" >&2
+      echo "layout: examples/$g/ is not in EXAMPLE_GROUPS in scripts/bloodshot (${EXAMPLE_GROUPS[*]})" >&2
       bad=1
     fi
   done
-  if grep -q -F '"src/examples/**/*.blood"' "$ROOT/src/package.blood"; then
-    has_rec=1
-  fi
-  if [[ $has_rec -eq 0 ]]; then
-    for g in "${EXAMPLE_GROUPS[@]}"; do
-      # Blood rejects batch globs that match no files, so without "**" only non-empty groups belong in src/package.blood.
-      if compgen -G "$ROOT/src/examples/$g/*.blood" >/dev/null && ! grep -q -F "\"src/examples/$g/*.blood\"" "$ROOT/src/package.blood"; then
-        echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*.blood\"" >&2
-        bad=1
-      fi
-      if compgen -G "$ROOT/src/examples/$g/*/*.blood" >/dev/null && ! grep -q -F "\"src/examples/$g/*/*.blood\"" "$ROOT/src/package.blood"; then
-        echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*/*.blood\"" >&2
-        bad=1
-      fi
-      if [[ -d "$ROOT/src/examples/$g" ]] && [[ -n "$(find "$ROOT/src/examples/$g" -mindepth 3 -type f -name '*.blood' -print -quit)" ]]; then
-        echo "layout: nested film subdirectories under src/examples/$g/ require \"src/examples/**/*.blood\" in src/package.blood" >&2
-        bad=1
-      fi
-    done
-  fi
   dupes="$(for g in "${EXAMPLE_GROUPS[@]}"; do group_names "$g"; done | LC_ALL=C sort | uniq -d)"
   if [[ -n "$dupes" ]]; then
     echo "layout: short name in more than one folder: $(echo $dupes)" >&2
@@ -85,7 +68,7 @@ check_examples_layout() {
   echo "layout: $summary; every short name is unique"
 }
 
-# Every batch entry in src/package.blood points at a folder the architecture doc names.
+# Every batch entry in package.blood points at a folder the architecture doc names.
 check_batch_docs() {
   local out="" bad=0 tag rest
   [[ -s "$ROOT/ARCHITECTURE.md" ]] || { echo "docs: ARCHITECTURE.md is missing or empty" >&2; return 1; }
@@ -101,6 +84,7 @@ check_batch_docs() {
       while (match(line, /"src\/[^"]+"/)) {
         p = substr(line, RSTART + 1, RLENGTH - 2)
         line = substr(line, RSTART + RLENGTH)
+        if (p == "src/**/*_tests.blood") continue
         sub(/\/\*\.blood$/, "", p)
         if (!(p in seen)) {
           seen[p] = 1
@@ -119,14 +103,14 @@ check_batch_docs() {
           if (index(arch[j], d) > 0) { found = 1; break }
         }
         if (!found) {
-          printf "ERR\tdocs: batch entry %s in src/package.blood is not named in ARCHITECTURE.md\n", d
+          printf "ERR\tdocs: batch entry %s in package.blood is not named in ARCHITECTURE.md\n", d
           bad = 1
         }
       }
       if (bad) exit 1
-      printf "OK\tdocs: %d batch entries in src/package.blood are named in ARCHITECTURE.md\n", n
+      printf "OK\tdocs: %d batch entries in package.blood are named in ARCHITECTURE.md\n", n
     }
-  ' "$ROOT/ARCHITECTURE.md" "$ROOT/src/package.blood")" || bad=1
+  ' "$ROOT/ARCHITECTURE.md" "$ROOT/package.blood")" || bad=1
   while IFS=$'\t' read -r tag rest; do
     case "$tag" in
       ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
@@ -190,8 +174,8 @@ check_hygiene() {
 # Engine and tools Blood files stay small: < 750 lines outside tests, < 800 in all. Films are exempt.
 check_engine_sizes() {
   local size_bad=0
-  find "$ROOT/src" "$ROOT/tools" -type f -name '*.blood' \
-    -not -path "$ROOT/src/examples/*" -not -path '*/target/*' -not -path '*/.blood/*' -print0 \
+  find "$ROOT/src" "$ROOT/cli" "$ROOT/tools" -type f -name '*.blood' \
+    -not -path '*/target/*' -not -path '*/.blood/*' -print0 \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" awk '
       function flush(   rel) {
@@ -284,7 +268,7 @@ check_sizes_and_hygiene() {
   check_shader_incs
   "$banner" "shell script sizes (scripts/**/*.sh, at most 750 lines each)"
   check_shell_sizes
-  "$banner" "vendored pkg/ui headers (byte-identical to pkg/ui when present)"
+  "$banner" "vendored ui headers (byte-identical to locked ui when fetched)"
   check_vendor_ui
   "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup, raw waitUntilCompleted)"
   check_hygiene
@@ -312,7 +296,7 @@ check_lint() {
   # Ceiling for public library APIs not yet called by a shipped example film.
   unwired_cap=1134
   lint_rc=0
-  lint_out="$(cd "$ROOT" && "$BLOOD" lint src/ tools/ 2>&1)" || lint_rc=$?
+  lint_out="$(cd "$ROOT" && "$BLOOD" lint src/ cli/ examples/ tools/ 2>&1)" || lint_rc=$?
   lint_out="$(printf '%s' "$lint_out" | tr -d '\r')"
   lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
     -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \
@@ -424,10 +408,10 @@ check_md_links() {
   (cd "$ROOT" && "$BLOOD" run tools/md_links.blood)
 }
 
-# Stages each proper batch prefix of src/package.blood in a scratch checkout (the package's
-# manifest cut to those batches, plus pkg/) and loads and type-checks it, tests included.
+# Stages each proper batch prefix of package.blood in a scratch checkout (the root package's
+# manifest cut to those batches, plus package.lock) and type-checks it, tests included.
 dag_prefixes() {
-  local manifest="$ROOT/src/package.blood"
+  local manifest="$ROOT/package.blood"
   local stage stage_cache
   stage="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-dag.XXXXXX")"
   # Blood 0.0.23+ requires BLOOD_CACHE_DIR outside the checkout and mode go-w (mktemp -d is 0700);
@@ -437,20 +421,19 @@ dag_prefixes() {
   if [[ $WINDOWS == 1 ]]; then
     stage_cache_env="$(cygpath -w "$stage_cache")"
   fi
-  # pkg/ is synced read-only; make the copy removable.
-  trap 'chmod -R u+w "$stage" 2>/dev/null; rm -rf "$stage" "$stage_cache"; trap - RETURN' RETURN
+  trap 'rm -rf "$stage" "$stage_cache"; trap - RETURN' RETURN
   mkdir -p "$stage/src"
-  cp -R "$ROOT/workspace.blood" "$ROOT/tools" "$stage/"
-  cp -cR "$ROOT/pkg" "$stage/pkg" 2>/dev/null || cp -R "$ROOT/pkg" "$stage/pkg"
+  cp "$ROOT/package.lock" "$stage/package.lock"
+  printf 'Workspace {\n    toolchain: "0.0.30"\n    members: ["."]\n}\n' > "$stage/workspace.blood"
 
   if grep -E 'Batch[[:space:]]*\{' "$manifest" | grep -q 'exclude:'; then
-    echo "dag: a batch in src/package.blood has an exclude list, which the prefix check does not stage" >&2
+    echo "dag: a batch in package.blood has an exclude list, which the prefix check does not stage" >&2
     return 1
   fi
   local names=() specs=()
   while IFS=$'\t' read -r name spec; do
     names+=("$name"); specs+=("$spec")
-  done < <(awk '/Batch[[:space:]]*\{[[:space:]]*name:/ {
+  done < <(awk '/Batch[[:space:]]*\{[[:space:]]*name:/ && !/marks:.*\.Test/ {
       match($0, /name:[[:space:]]*"[^"]+"/)
       nm = substr($0, RSTART, RLENGTH)
       sub(/name:[[:space:]]*"/, "", nm)
@@ -471,9 +454,15 @@ dag_prefixes() {
         cp "$f" "$stage/${f#"$ROOT"/}"
       done
     done
-    awk -v keep=$((k + 1)) \
-      '/Batch[[:space:]]*\{[[:space:]]*name:/ { if (++seen > keep) next } { print }' \
-      "$manifest" > "$stage/src/package.blood"
+    awk -v keep=$((k + 1)) '
+      /Batch[[:space:]]*\{[[:space:]]*name:/ && /marks:.*\.Test/ {
+        sub(/,[[:space:]]*"src\/host\/tests\/\*\.blood"/, "")
+        print
+        next
+      }
+      /Batch[[:space:]]*\{[[:space:]]*name:/ { if (++seen > keep) next }
+      { print }
+    ' "$manifest" > "$stage/package.blood"
     if (cd "$stage" && BLOOD_CACHE_DIR="$stage_cache_env" "$BLOOD" check src/) > "$log" 2>&1; then
       local checked
       checked="$(grep -Eo '[0-9]+ definitions checked' "$log" | tail -1 || true)"
@@ -500,7 +489,7 @@ dag_prefixes() {
 }
 
 run_dag() {
-  # The batch DAG in src/package.blood, checked two ways:
+  # The batch DAG in package.blood, checked two ways:
   #  1. Production code: every `src/<dir>` edge from `blood map src --deps` must point at the
   #     same or an earlier batch.
   #  2. Everything, tests included: each batch prefix (core; core + scene; ...) is staged alone
@@ -510,6 +499,16 @@ run_dag() {
   ensure_loaded
   (cd "$ROOT" && "$BLOOD" map src --deps --limit 100000 2>&1) | tr -d '\r' | awk '
     FNR == NR && /Batch[[:space:]]*\{[[:space:]]*name:/ {
+      if ($0 ~ /marks:.*\.Test/) {
+        line = $0; sub(/exclude:.*/, "", line)
+        while (match(line, /"src[^"]*"/)) {
+          p = substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH)
+          if (p ~ /\*\*/) continue
+          sub(/\/\*\.blood$/, "", p); if (p ~ /\.blood$/) { sub(/\/[^\/]*$/, "", p) }
+          test_dirs[p] = 1
+        }
+        next
+      }
       match($0, /name:[[:space:]]*"[^"]+"/)
       nm = substr($0, RSTART, RLENGTH)
       sub(/name:[[:space:]]*"/, "", nm)
@@ -530,6 +529,7 @@ run_dag() {
     }
     function batch_of(d,   k) {
       if (d in rank) return rank[d]
+      if (d in test_dirs) return nb
       for (k in rec) if (index(d, k) == 1) return rec[k]
       return -1
     }
@@ -538,13 +538,13 @@ run_dag() {
       a = $1; b = $3; edges++
       ra = batch_of(a); rb = batch_of(b)
       if (ra < 0 || rb < 0) { printf "dag: %s is in no batch (%s)\n", (ra >= 0) ? b : a, $0; bad++; next }
-      if (ra < rb) { printf "dag: backward edge %s [%s -> %s]\n", $0, bname[ra], bname[rb]; bad++ }
+      if (ra < rb) { printf "dag: backward edge %s [%s -> %s]\n", $0, (ra < nb ? bname[ra] : "tests"), (rb < nb ? bname[rb] : "tests"); bad++ }
     }
     END {
       order = bname[0]
       for (r = 1; r < nb; r++) order = order " < " bname[r]
       printf "dag: %d batches (%s), %d cross-directory edges, %d backward\n", nb, order, edges, bad
       exit bad > 0
-    }' "$ROOT/src/package.blood" -
+    }' "$ROOT/package.blood" -
   dag_prefixes
 }

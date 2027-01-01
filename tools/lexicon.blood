@@ -400,7 +400,7 @@ priv fn inspect_layout(paths: [str], mut out: Vec<Finding>) {
         if is_misnamed_test(file_name) {
             out.push(Finding { rule: .MisnamedTest, path: path.clone(), line: 0, detail: "rename `*_tests_*.blood` to `*_tests.blood`" })
         }
-        if !path.starts_with("src/") || file_name == "package.blood" { continue }
+        if !(path.starts_with("src/") || path.starts_with("cli/") || path.starts_with("examples/")) || file_name == "package.blood" { continue }
         let dir = std.path.parent(path) ?? "src"
         let dir_name = std.path.file_name(dir) ?? dir.clone()
         if file_name == "$dir_name.blood" {
@@ -439,7 +439,7 @@ priv fn compare_findings(a: Finding, b: Finding) -> Ordering {
 
 priv fn collect_report(options: Options) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let paths: Vec<str> = []
-    for sub in ["src", "tools"] { walk_blood_files(WalkTarget { root: options.root.clone(), rel: sub.clone() }, mut paths)? }
+    for sub in ["src", "cli", "examples", "tools"] { walk_blood_files(WalkTarget { root: options.root.clone(), rel: sub.clone() }, mut paths)? }
     paths.sort()
     let findings: Vec<Finding> = []
     inspect_layout(paths.view_of(), mut findings)

@@ -369,8 +369,8 @@ pub fn main() -> u8 {
                     .Run { film, args: film_args, note } => {
                         if note is .Some(line) { std.sys.Stdio.eprintln(line) }
                         match film {
-                            .Celadon => bloodshot.celadon.run(film_args)
-                            .CopperRelay => bloodshot.copper_relay.run(film_args)
+                            .Celadon => bloodshot.cli.demo_celadon.run(film_args)
+                            .CopperRelay => bloodshot.cli.demo_copper_relay.run(film_args)
                         }
                     }
                     _ => 2u8
@@ -393,7 +393,7 @@ pub fn main() -> u8 {
             .Track { args } => bloodshot.run_track_cli_args(args)
             .Performance { args } => {
                 provide { std.sys.Net.Live } {
-                    bloodshot.run_performance_cli_args(args)
+                    bloodshot.performance_cli.run(args)
                 }
             }
             .Probe { args } => bloodshot.run_probe_cli_args(args)

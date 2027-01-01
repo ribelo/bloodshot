@@ -83,8 +83,8 @@ jobs:
           mac=false
           win=false
           blood=false
-          mac_re='^(src/mac/|src/[^/]+\.h$|src/gpu/[^/]+\.h$|src/win/media_shared\.h$|src/package\.blood$|scripts/install-toolchain\.sh$|scripts/BLOOD|\.github/workflows/check\.yml$)'
-          win_re='^(src/|tools/|scripts/|assets/|workspace\.blood$|blood-lint\.json$|\.gitattributes$|\.github/workflows/check\.yml$)'
+          mac_re='^(src/mac/|src/[^/]+\.h$|src/gpu/[^/]+\.h$|src/win/media_shared\.h$|package\.blood$|package\.lock$|scripts/ci-install-blood\.sh$|\.github/workflows/check\.yml$)'
+          win_re='^(src/|cli/|examples/|tools/|scripts/|assets/|workspace\.blood$|package\.blood$|package\.lock$|blood-lint\.json$|\.gitattributes$|\.github/workflows/check\.yml$)'
           # src/mac/ files included directly or transitively by src/win/ or src/linux/.
           win_mac_shared_re='^src/mac/(err_shared\.h|negative_exr\.h|fx_surface_pose\.h|temporal_packet\.h|linear_exr[^/]*|cylinder_track[^/]*|plane_track[^/]*|surface_track[^/]*|track_recovery_mac\.m)$'
           docs_re='^((docs|skills)/|.*\.md$|LICENSE$|CODE_OF_CONDUCT\.md$|THIRD-PARTY-NOTICES\.md$)'
@@ -195,8 +195,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bash scripts/install-toolchain.sh
-          tc_dir="$GITHUB_WORKSPACE/.toolchain/blood-0.0.30-c28f09053"
+          bash scripts/ci-install-blood.sh
+          tc_dir="$GITHUB_WORKSPACE/.toolchain/blood-0.0.30"
           test -x "$tc_dir/bin/blood"
           test -d "$GITHUB_WORKSPACE/pkg/ui/linux"
           # Blood 0.0.23+ requires BLOOD_CACHE_DIR outside the checkout and mode go-w.
@@ -384,14 +384,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bash scripts/install-toolchain.sh
-          test -d "$GITHUB_WORKSPACE/pkg/ui/mac"
+          bash scripts/ci-install-blood.sh
 
       - name: Verify Obj-C syntax (C23, ARC, warnings fatal)
         shell: bash
         run: |
           set -euo pipefail
-          # check_objc in the static job guarantees every src/mac/*.m is in src/package.blood.
+          # check_objc in the static job guarantees every src/mac/*.m is in package.blood.
           # (.metal.inc files are included fragments assembled with runtime preambles by
           # pathtrace_pipeline_mac.m, not standalone Metal translation units.)
           files=()
@@ -447,7 +446,7 @@ jobs:
           path: |
             target/win/downloads/*.zip
             target/win/downloads/*.tar.gz
-          key: windows-deps-${{ hashFiles('scripts/BLOOD_SHA', 'scripts/windows-setup.ps1') }}
+          key: windows-deps-${{ hashFiles('package.lock', 'scripts/windows-setup.ps1') }}
 
       - name: Locate LLVM and run Windows setup (PowerShell 5.1)
         shell: pwsh
@@ -498,14 +497,14 @@ jobs:
           $clang = $env:BLOOD_CC
           & $clang --version | Select-Object -First 1
 
-          # Extract windows: Link.c_sources dynamically from src/package.blood.
-          $pkgLines = Get-Content -LiteralPath 'src/package.blood' | ForEach-Object { $_ -replace '//.*$', '' }
+          # Extract windows: Link.c_sources dynamically from package.blood.
+          $pkgLines = Get-Content -LiteralPath 'package.blood' | ForEach-Object { $_ -replace '//.*$', '' }
           $pkgText = $pkgLines -join "`n"
           $winMatch = [regex]::Match($pkgText, '(?s)(?:^|\n)\s*windows:\s*Link\s*\{[^}]*?\bc_sources:\s*\[([^\]]*)\]')
           if (-not $winMatch.Success) {
-            throw 'Could not locate windows: Link c_sources in src/package.blood'
+            throw 'Could not locate windows: Link c_sources in package.blood'
           }
-          $sources = @([regex]::Matches($winMatch.Groups[1].Value, '"([^"]+)"') | ForEach-Object { 'src/' + $_.Groups[1].Value })
+          $sources = @([regex]::Matches($winMatch.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
           if ($sources.Count -lt 50) {
             throw "Expected at least 50 windows: Link c_sources entries, found $($sources.Count)"
           }
@@ -551,7 +550,7 @@ jobs:
             }
           } -ThrottleLimit $throttle)
 
-          # Standalone C helpers outside src/package.blood (varispeed.c defines _CRT_SECURE_NO_WARNINGS itself).
+          # Standalone C helpers outside package.blood (varispeed.c defines _CRT_SECURE_NO_WARNINGS itself).
           $extras = @(
             @{ Path = 'scripts/project/varispeed.c'; Args = @() },
             @{ Path = 'tools/frames/movie.c'; Args = @('-isystem', $winInc) }
@@ -631,7 +630,7 @@ jobs:
           export BLOOD_TEST_TIMEOUT_MS=120000
           export BLOODSHOT_TRACE=cpu
           bash scripts/bloodshot test --engine native \
-            src/cli/bloodshot_install.blood \
+            cli/bloodshot_install.blood \
             src/project/doc/json_tests.blood \
             src/project/doc/project_tests.blood \
             src/project/doc/cli_verbs_tests.blood \
@@ -671,7 +670,7 @@ jobs:
             --out "$out"
           test -s "$out"
           # Confirm package-cli.sh restored the stamped version/channel file.
-          git diff --exit-code -- src/cli/bloodshot.blood
+          git diff --exit-code -- cli/bloodshot.blood
 
       - name: Verify CLI DelayImport and System32-only PATH smoke
         shell: pwsh

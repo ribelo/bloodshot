@@ -10,7 +10,7 @@ Keep the original sound, frame timestamps, orientation, pixel aspect and color t
 | Edit in code | [bloodshot.edit.Sequence](../../../src/edit/sequence.blood) has exact frame time and half-open source windows. [Operations](../../../src/edit/ops.blood) include insert, overwrite, split, trim, slip, lift and ripple delete. Track and clip indices belong to this revision. |
 | Freeze or retime | [SpeedRamp.compile](../../../src/edit/ramp.blood) takes local frame offsets starting at zero. Speeds are source frames per timeline frame. Linear speed gives quadratic source time. Check `source_at` at both boundaries. |
 | Nest and animate layers | [Comp](../../../src/stage/comp/stack.blood) is an ordered stack in pixels. [CompPlan](../../../src/stage/comp/plan.blood) compiles the graph. `Layer.source_ns` resolves source time. For a single flat group, use [Stage layers](graphics.md#panels-glass-and-light). |
-| Cut media, generators and tracked elements from JSON | Build the [project CLI](../../../src/cli/project.blood) below. |
+| Cut media, generators and tracked elements from JSON | Build the [project CLI](../../../cli/project.blood) below. |
 
 ## Use the Blood project CLI
 

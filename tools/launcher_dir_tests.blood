@@ -12,12 +12,12 @@ test "tools.launcher_dir: scripts/view rejects pre-existing and raced destinatio
 set -euo pipefail
 repo="$PWD"
 root="$(cd "$1" && pwd)"
-mkdir -p "$root/scripts/lib" "$root/src/cli" "$root/.blood/std-store" "$root/target/bloodshot_view"
-for f in scripts/view scripts/resolve-blood.sh scripts/BLOOD_SHA \
+mkdir -p "$root/scripts/lib" "$root/cli" "$root/.blood/std-store" "$root/target/bloodshot_view"
+for f in scripts/view scripts/resolve-blood.sh \
          scripts/lib/build.sh scripts/lib/env.sh scripts/lib/wgpu.sh; do
   cp "$repo/$f" "$root/$f"
 done
-: > "$root/src/cli/viewer.blood"
+: > "$root/cli/viewer.blood"
 
 cat > "$root/fake-blood" <<'FB'
 #!/usr/bin/env bash

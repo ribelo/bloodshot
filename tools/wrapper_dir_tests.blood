@@ -51,8 +51,9 @@ test "tools.wrapper_dir: target/qa and target/sheet directories never trigger ex
         let rel = "target/wrapper-dir-${pid}-${nonce}"
         defer { std.sys.Fs.remove_tree(rel) ?? () }
         std.sys.Fs.make_dir_all("$rel/scripts/lib")?
-        std.sys.Fs.make_dir_all("$rel/src/cli")?
-        std.sys.Fs.make_dir_all("$rel/pkg")?
+        std.sys.Fs.make_dir_all("$rel/src")?
+        std.sys.Fs.make_dir_all("$rel/cli")?
+        std.sys.Fs.make_dir_all("$rel/examples")?
         std.sys.Fs.make_dir_all("$rel/tools")?
         std.sys.Fs.make_dir_all("$rel/.blood/std-store")?
         std.sys.Fs.make_dir_all("$rel/target/qa")?
@@ -62,7 +63,6 @@ test "tools.wrapper_dir: target/qa and target/sheet directories never trigger ex
 
         let files = [
             "scripts/bloodshot",
-            "scripts/BLOOD_SHA",
             "scripts/resolve-blood.sh",
             "scripts/lib/env.sh",
             "scripts/lib/checks.sh",
@@ -73,8 +73,10 @@ test "tools.wrapper_dir: target/qa and target/sheet directories never trigger ex
         for f in files { copy_text(f, "$root/$f")? }
 
         std.sys.write_text("$root/workspace.blood", "Workspace {}\n")?
-        std.sys.write_text("$root/src/cli/qa.blood", "namespace bloodshot.qa\n")?
-        std.sys.write_text("$root/src/cli/sheet.blood", "namespace bloodshot.sheet\n")?
+        std.sys.write_text("$root/package.blood", "Package { name: \"bloodshot\" }\n")?
+        std.sys.write_text("$root/package.lock", "Lock { deps: [] }\n")?
+        std.sys.write_text("$root/cli/qa.blood", "namespace bloodshot.qa\n")?
+        std.sys.write_text("$root/cli/sheet.blood", "namespace bloodshot.sheet\n")?
         std.sys.write_text("$root/tools/package.blood", "Package { name: \"tools\" }\n")?
         std.sys.write_text("$root/tools/catalog.blood", "namespace tools.catalog\n")?
         std.sys.write_text("$root/target/qa/keep.txt", "qa-sentinel")?
@@ -100,7 +102,7 @@ test "tools.wrapper_dir: target/qa and target/sheet directories never trigger ex
         assert !std.sys.Fs.exists("$root/target/sheet/sheet")?
 
         // Direct target/<name> outputs fail cleanly with exit 1 (never 126) and keep the dir intact.
-        let build_qa = run_wrapper(root, fake_blood, ["build", "src/cli/qa.blood"])?
+        let build_qa = run_wrapper(root, fake_blood, ["build", "cli/qa.blood"])?
         assert build_qa.status == (std.sys.Exit.Code { code: 1 })
         assert build_qa.stderr.contains("path is a directory")
         assert std.sys.Fs.read_text("$root/target/qa/keep.txt")? == "qa-sentinel"
@@ -151,7 +153,8 @@ test "tools.wrapper_dir: Linux build and setup reject missing pkg/ui shell heade
         let rel = "target/linux-ui-hdrs-${pid}-${nonce}"
         defer { std.sys.Fs.remove_tree(rel) ?? () }
         std.sys.Fs.make_dir_all("$rel/scripts/lib")?
-        std.sys.Fs.make_dir_all("$rel/src/examples/studies")?
+        std.sys.Fs.make_dir_all("$rel/src")?
+        std.sys.Fs.make_dir_all("$rel/examples/studies")?
         std.sys.Fs.make_dir_all("$rel/pkg/ui/linux")?
         std.sys.Fs.make_dir_all("$rel/.blood/std-store")?
         std.sys.Fs.make_dir_all("$rel/inc/xcb")?
@@ -160,7 +163,6 @@ test "tools.wrapper_dir: Linux build and setup reject missing pkg/ui shell heade
 
         let files = [
             "scripts/bloodshot",
-            "scripts/BLOOD_SHA",
             "scripts/resolve-blood.sh",
             "scripts/lib/env.sh",
             "scripts/lib/checks.sh",
@@ -171,8 +173,11 @@ test "tools.wrapper_dir: Linux build and setup reject missing pkg/ui shell heade
         for f in files { copy_text(f, "$root/$f")? }
 
         std.sys.write_text("$root/workspace.blood", "Workspace {}\n")?
+        std.sys.write_text("$root/package.blood", "Package { name: \"bloodshot\" }\n")?
+        std.sys.write_text("$root/package.lock", "Lock { deps: [] }\n")?
+        std.sys.write_text("$root/examples/package.blood", "Package { name: \"bloodshot.examples\" }\n")?
         std.sys.write_text("$root/pkg/ui/linux/ui_linux.h", "#pragma once\n")?
-        std.sys.write_text("$root/src/examples/studies/demo.blood", "namespace bloodshot.demo\n")?
+        std.sys.write_text("$root/examples/studies/demo.blood", "namespace bloodshot.demo\n")?
         // Stage every required header except wayland-client.h.
         std.sys.write_text("$root/inc/wayland-util.h", "")?
         std.sys.write_text("$root/inc/xcb/xcb.h", "")?
@@ -183,7 +188,7 @@ test "tools.wrapper_dir: Linux build and setup reject missing pkg/ui shell heade
         let fake_cc = "$root/fake-cc"
         let fake_cache = "$root/fake-cache"
         std.sys.write_text(fake_blood, fake_blood_script())?
-        let cc_body = "#!/usr/bin/env bash\nexec clang -nostdinc -I\"$root/inc\" \"$$@\"\n"
+        let cc_body = "#!/usr/bin/env bash\nexec env -u NIX_CFLAGS_COMPILE clang -nostdinc -I\"$root/inc\" \"$$@\"\n"
         std.sys.write_text(fake_cc, cc_body)?
         let ch = run_cmd("chmod", ["+x", fake_blood.clone(), fake_cc.clone(), "$root/scripts/bloodshot"])?
         assert ch.status == (std.sys.Exit.Code { code: 0 })
@@ -344,8 +349,9 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
         let rel = "target/linux-ui-stub-${pid}-${nonce}"
         defer { std.sys.Fs.remove_tree(rel) ?? () }
         std.sys.Fs.make_dir_all("$rel/scripts/lib")?
-        std.sys.Fs.make_dir_all("$rel/src/examples/studies")?
-        std.sys.Fs.make_dir_all("$rel/src/cli")?
+        std.sys.Fs.make_dir_all("$rel/src")?
+        std.sys.Fs.make_dir_all("$rel/examples/studies")?
+        std.sys.Fs.make_dir_all("$rel/cli")?
         std.sys.Fs.make_dir_all("$rel/pkg/ui/linux")?
         std.sys.Fs.make_dir_all("$rel/.blood/std-store")?
         std.sys.Fs.make_dir_all("$rel/inc/xcb")?
@@ -357,7 +363,6 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
             "scripts/bloodshot",
             "scripts/view",
             "scripts/package-cli.sh",
-            "scripts/BLOOD_SHA",
             "scripts/resolve-blood.sh",
             "scripts/lib/env.sh",
             "scripts/lib/checks.sh",
@@ -369,11 +374,14 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
 
         let cli_orig = "namespace bloodshot.cli\npub const BLOODSHOT_VERSION: str = \"0.0.0-local\"\npub const BLOODSHOT_CHANNEL: str = \"dev\"\n"
         std.sys.write_text("$root/workspace.blood", "Workspace {}\n")?
+        std.sys.write_text("$root/package.blood", "Package { name: \"bloodshot\" }\n")?
+        std.sys.write_text("$root/package.lock", "Lock { deps: [] }\n")?
+        std.sys.write_text("$root/examples/package.blood", "Package { name: \"bloodshot.examples\" }\n")?
         std.sys.write_text("$root/pkg/ui/linux/ui_linux.h", "#pragma once\n")?
-        std.sys.write_text("$root/src/examples/studies/demo.blood", "namespace bloodshot.demo\n")?
-        std.sys.write_text("$root/src/cli/viewer.blood", "namespace bloodshot.viewer\n")?
-        std.sys.write_text("$root/src/cli/bloodshot.blood", cli_orig)?
-        std.sys.write_text("$root/scripts/install-toolchain.sh", "#!/usr/bin/env bash\nexit 0\n")?
+        std.sys.write_text("$root/examples/studies/demo.blood", "namespace bloodshot.demo\n")?
+        std.sys.write_text("$root/cli/viewer.blood", "namespace bloodshot.viewer\n")?
+        std.sys.write_text("$root/cli/bloodshot.blood", cli_orig)?
+        std.sys.write_text("$root/scripts/ci-install-blood.sh", "#!/usr/bin/env bash\nexit 0\n")?
         std.sys.write_text("$root/inc/wayland-util.h", "")?
         std.sys.write_text("$root/inc/xcb/xcb.h", "")?
         std.sys.write_text("$root/inc/xkbcommon/xkbcommon.h", "")?
@@ -386,9 +394,7 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
         std.sys.Fs.make_dir_all("$fake_cache/v1/ws/11111111111111111111111111111111/f52/k2-objects")?
         std.sys.write_text(cache_sentinel, "ELF:$marker\n")?
 
-        let sha_raw = std.sys.Fs.read_text("$root/scripts/BLOOD_SHA")?
-        let sha9 = sha_raw[0..9].clone()
-        let tc_bin = "$root/.toolchain/blood-0.0.30-$sha9/bin"
+        let tc_bin = "$root/.toolchain/blood-0.0.30/bin"
         std.sys.Fs.make_dir_all("$tc_bin/std-store")?
 
         let fake_blood = "$root/fake-blood"
@@ -396,11 +402,11 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
         let blood_body = fake_stub_aware_blood_script(marker)
         std.sys.write_text(fake_blood, blood_body)?
         std.sys.write_text("$tc_bin/blood", blood_body)?
-        std.sys.write_text(fake_cc, "#!/usr/bin/env bash\n[[ $$1 == -print-file-name=libGLU.a ]] && { echo \"$root/libGLU.a\"; exit; }\nexec clang -nostdinc -I\"$root/inc\" \"$$@\"\n")?
+        std.sys.write_text(fake_cc, "#!/usr/bin/env bash\n[[ $$1 == -print-file-name=libGLU.a ]] && { echo \"$root/libGLU.a\"; exit; }\nexec env -u NIX_CFLAGS_COMPILE clang -nostdinc -I\"$root/inc\" \"$$@\"\n")?
         let ch = run_cmd("chmod", [
             "+x", fake_blood.clone(), "$tc_bin/blood", fake_cc.clone(),
             "$root/scripts/bloodshot", "$root/scripts/view",
-            "$root/scripts/package-cli.sh", "$root/scripts/install-toolchain.sh",
+            "$root/scripts/package-cli.sh", "$root/scripts/ci-install-blood.sh",
         ])?
         assert ch.status == (std.sys.Exit.Code { code: 0 })
 
@@ -423,7 +429,7 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
         assert pkg_blocked.status == (std.sys.Exit.Code { code: 1 })
         assert pkg_blocked.stderr.contains("wayland-client.h")
         assert std.sys.Fs.read_text(pkg_out)? == "previous-cli-binary\n"
-        assert std.sys.Fs.read_text("$root/src/cli/bloodshot.blood")? == cli_orig
+        assert std.sys.Fs.read_text("$root/cli/bloodshot.blood")? == cli_orig
 
         // Install the missing header; clean builds succeed and leave compiler-owned cache untouched.
         std.sys.write_text("$root/inc/wayland-client.h", "")?
@@ -451,7 +457,7 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
         assert pkg_ok.status == (std.sys.Exit.Code { code: 0 })
         assert std.sys.Fs.read_text(pkg_out)?.contains("bloodshot 0.9.9-test")
         assert std.sys.Fs.read_text(pkg_log)?.contains("bloodshot.cli.main db=<unset>")
-        assert std.sys.Fs.read_text("$root/src/cli/bloodshot.blood")? == cli_orig
+        assert std.sys.Fs.read_text("$root/cli/bloodshot.blood")? == cli_orig
         assert std.sys.Fs.list("$root/out")?.len() == 1
 
         // Stub output is rejected before publishing, preserving previous binaries and cache files.
@@ -493,7 +499,7 @@ test "tools.wrapper_dir: Linux build, view, and package-cli reject stub outputs 
         assert pkg_refused.status == (std.sys.Exit.Code { code: 1 })
         assert pkg_refused.stderr.contains("linked the headerless pkg/ui/linux stub")
         assert std.sys.Fs.read_text(pkg_out)?.contains("bloodshot 0.9.9-test")
-        assert std.sys.Fs.read_text("$root/src/cli/bloodshot.blood")? == cli_orig
+        assert std.sys.Fs.read_text("$root/cli/bloodshot.blood")? == cli_orig
         assert std.sys.Fs.list("$root/out")?.len() == 1
 
         // Warm calls do not rebuild or scan unchanged binaries; touching a wrapper input invalidates once.

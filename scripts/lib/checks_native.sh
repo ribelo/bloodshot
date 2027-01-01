@@ -7,7 +7,7 @@ check_objc() {
   local bad=0 stats="" count=0 largest=0 c l tag rest
   stats="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) -print0 \
     | LC_ALL=C sort -z \
-    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/package.blood" awk '
       function relpath(p) {
         return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
       }
@@ -33,8 +33,8 @@ check_objc() {
           if (f ~ /\.m$/) {
             b = f
             sub(/.*\//, "", b)
-            if (index(pkg, "\"mac/" b "\"") == 0) {
-              printf "ERR\tobjc: %s is not in c_sources in src/package.blood, so it is never compiled\n", relpath(f)
+            if (index(pkg, "\"src/mac/" b "\"") == 0) {
+              printf "ERR\tobjc: %s is not in c_sources in package.blood, so it is never compiled\n", relpath(f)
               bad = 1
             }
           }
@@ -66,8 +66,8 @@ check_objc() {
         ;;
     esac
   done <<< "$stats"
-  if ! grep -q -F '"-Wall", "-Wextra", "-Werror"' "$ROOT/src/package.blood"; then
-    echo "objc: c_flags in src/package.blood must keep \"-Wall\", \"-Wextra\", \"-Werror\"" >&2
+  if ! grep -q -F '"-Wall", "-Wextra", "-Werror"' "$ROOT/package.blood"; then
+    echo "objc: c_flags in package.blood must keep \"-Wall\", \"-Wextra\", \"-Werror\"" >&2
     bad=1
   fi
   local exp_tmp ext_tmp dupes only_c only_b
@@ -141,7 +141,7 @@ check_portable_c() {
       fi
     } \
     | LC_ALL=C sort -z \
-    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/package.blood" awk '
       function relpath(p) {
         return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
       }
@@ -166,9 +166,8 @@ check_portable_c() {
           count++
           rel = relpath(f)
           if ((index(rel, "src/win/") == 1 || index(rel, "src/linux/") == 1 || index(rel, "src/gpu/") == 1) && rel ~ /\.c$/) {
-            crel = substr(rel, 5)
-            if (index(pkg, "\"" crel "\"") == 0) {
-              printf "ERR\tc: %s is not in c_sources in src/package.blood, so it is never compiled\n", rel
+            if (index(pkg, "\"" rel "\"") == 0) {
+              printf "ERR\tc: %s is not in c_sources in package.blood, so it is never compiled\n", rel
               bad = 1
             }
           }
@@ -335,7 +334,7 @@ check_portable_c_exports() {
     in_p && in_c {
       line = $0
       while (match(line, /"[^"]+\.c"/)) {
-        queue[++qn] = "src/" substr(line, RSTART + 1, RLENGTH - 2)
+        queue[++qn] = substr(line, RSTART + 1, RLENGTH - 2)
         line = substr(line, RSTART + RLENGTH)
       }
       if ($0 ~ /\]/) { in_c = 0; in_p = 0 }
@@ -343,7 +342,7 @@ check_portable_c_exports() {
     END {
       for (qi = 1; qi <= qn; qi++) scan_file(queue[qi])
     }
-  ' src/package.blood) | LC_ALL=C sort > "$exp_tmp"
+  ' package.blood) | LC_ALL=C sort > "$exp_tmp"
   find "$ROOT/src" -type f -name '*.blood' -print0 | LC_ALL=C sort -z | xargs -0 env LC_ALL=C awk -v plat="$plat" '
     FNR == 1 { pending_target = "" }
     {

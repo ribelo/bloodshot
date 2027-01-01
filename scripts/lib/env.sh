@@ -238,12 +238,12 @@ group_blurb() {
 group_names() {
   local f d
   {
-    for f in "$ROOT"/src/examples/"$1"/*.blood; do
+    for f in "$ROOT"/examples/"$1"/*.blood; do
       [[ -f "$f" ]] || continue
       f="${f##*/}"
       echo "${f%.blood}"
     done
-    for f in "$ROOT"/src/examples/"$1"/*/main.blood; do
+    for f in "$ROOT"/examples/"$1"/*/main.blood; do
       [[ -f "$f" ]] || continue
       d="${f%/main.blood}"
       echo "${d##*/}"
@@ -253,10 +253,10 @@ group_names() {
 
 film_entry_path() {
   local g="$1" n="$2"
-  if [[ -f "$ROOT/src/examples/$g/$n.blood" ]]; then
-    echo "$ROOT/src/examples/$g/$n.blood"
+  if [[ -f "$ROOT/examples/$g/$n.blood" ]]; then
+    echo "$ROOT/examples/$g/$n.blood"
   else
-    echo "$ROOT/src/examples/$g/$n/main.blood"
+    echo "$ROOT/examples/$g/$n/main.blood"
   fi
 }
 
@@ -294,7 +294,7 @@ list_examples() {
     local known=0
     for g in "${EXAMPLE_GROUPS[@]}"; do [[ "$g" == "$only" ]] && known=1; done
     if [[ $known -eq 0 ]]; then
-      echo "bloodshot list: no folder src/examples/$only (folders: ${EXAMPLE_GROUPS[*]})" >&2
+      echo "bloodshot list: no folder examples/$only (folders: ${EXAMPLE_GROUPS[*]})" >&2
       exit 1
     fi
   fi
@@ -317,7 +317,7 @@ list_examples() {
     done <<< "$entries"
   done
   if [[ $names -eq 0 ]]; then
-    printf '\n%d films under src/examples/. Name one by its short name: %s render <name>\n' "$total" "$0"
+    printf '\n%d films under examples/. Name one by its short name: %s render <name>\n' "$total" "$0"
   fi
 }
 

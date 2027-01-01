@@ -9,7 +9,7 @@ resolve_example() {
     exit 1
   fi
   # A film is named by its short name (`celadon`), whichever folder holds it; `flagship/celadon`,
-  # a multi-file film folder (`src/examples/studies/foo`), and a path from the repo root work too.
+  # a multi-file film folder (`examples/studies/foo`), and a path from the repo root work too.
   raw="${raw%/}"
   local base="${raw##*/}"
   base="${base%.blood}"
@@ -21,22 +21,22 @@ resolve_example() {
     file="$ROOT/$raw/main.blood"
     hits=1
   else
-    for f in "$ROOT"/src/examples/*/"$base".blood "$ROOT"/src/examples/*/"$base"/main.blood; do
+    for f in "$ROOT"/examples/*/"$base".blood "$ROOT"/examples/*/"$base"/main.blood; do
       [[ -f "$f" ]] || continue
       file="$f"
       hits=$((hits + 1))
     done
   fi
   if [[ $hits -eq 0 ]]; then
-    echo "bloodshot: unknown example '$raw' (no src/examples/*/${base}.blood or src/examples/*/${base}/main.blood; run '$0 list')" >&2
+    echo "bloodshot: unknown example '$raw' (no examples/*/${base}.blood or examples/*/${base}/main.blood; run '$0 list')" >&2
     exit 1
   fi
   if [[ $hits -gt 1 ]]; then
-    echo "bloodshot: '$base' names $hits films under src/examples/; short names must be unique" >&2
+    echo "bloodshot: '$base' names $hits films under examples/; short names must be unique" >&2
     exit 1
   fi
-  if [[ "$file" == "$ROOT"/src/examples/*/*/main.blood ]]; then
-    local ex_rel="${file#"$ROOT"/src/examples/}"
+  if [[ "$file" == "$ROOT"/examples/*/*/main.blood ]]; then
+    local ex_rel="${file#"$ROOT"/examples/}"
     local ex_rest="${ex_rel#*/}"
     if [[ "${ex_rest#*/}" != "main.blood" ]]; then
       echo "bloodshot: '$raw' is a subdirectory of a multi-file film, not a film root" >&2
@@ -73,20 +73,20 @@ inputs_changed() {
 }
 
 bloodshot_inputs=(
-  "$ROOT/workspace.blood" "$ROOT/src" "$ROOT/pkg"
+  "$ROOT/workspace.blood" "$ROOT/package.blood" "$ROOT/package.lock" "$ROOT/src"
   "$ROOT/scripts/lib/env.sh" "$ROOT/scripts/lib/build.sh" "$ROOT/scripts/lib/wgpu.sh"
 )
-# Films under src/examples/ never import sibling films, and standalone tools in
-# src/cli/ never import src/examples/, so editing a film only invalidates its
-# own binary while engine, pkg/, workspace.blood, and build-wrapper edits still
+# Films under examples/ never import sibling films, and standalone tools in
+# cli/ never import examples/, so editing a film only invalidates its
+# own binary while engine, package.blood/lock, workspace.blood, and build-wrapper edits still
 # invalidate all targets once (golden keeps watching all of bloodshot_inputs).
 example_inputs() {
   if [[ -n "${EXAMPLE_DIR:-}" ]]; then
-    EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}" "$EXAMPLE_DIR")
-  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/examples/"* ]]; then
-    EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}" "$EXAMPLE_FILE")
-  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/cli/"* ]]; then
-    EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}")
+    EXAMPLE_INPUTS=("${bloodshot_inputs[@]}" "$ROOT/examples/package.blood" "$EXAMPLE_DIR")
+  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/examples/"* ]]; then
+    EXAMPLE_INPUTS=("${bloodshot_inputs[@]}" "$ROOT/examples/package.blood" "$EXAMPLE_FILE")
+  elif [[ "${EXAMPLE_FILE:-}" == "$ROOT/cli/"* ]]; then
+    EXAMPLE_INPUTS=("${bloodshot_inputs[@]}" "$ROOT/cli")
   else
     EXAMPLE_INPUTS=("${bloodshot_inputs[@]}")
   fi
@@ -230,7 +230,7 @@ compile_example() (
   [[ -f "$built" ]] || built="$stage/$EXAMPLE_NAME$BIN_SUFFIX"
   if [[ "$cmd" != frames ]]; then
     rebuild_target="$EXAMPLE_NAME"
-    [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/cli/"* ]] && rebuild_target="${EXAMPLE_FILE#"$ROOT"/}"
+    [[ "${EXAMPLE_FILE:-}" == "$ROOT/cli/"* ]] && rebuild_target="${EXAMPLE_FILE#"$ROOT"/}"
     reject_linux_ui_stub_bin "$built" "$EXAMPLE_NAME" "./scripts/bloodshot build $rebuild_target" || return 1
   fi
   publish_build "$built" "$EXAMPLE_BIN" "$stage/started" "${EXAMPLE_INPUTS[@]}"
@@ -414,7 +414,7 @@ warmup() {
     if [[ "$host" == project_varispeed ]]; then
       status="$(set -e; build_varispeed 3>&1)"
     else
-      status="$(set -e; build_if_needed "src/cli/$host.blood" 3>&1)"
+      status="$(set -e; build_if_needed "cli/$host.blood" 3>&1)"
     fi
     end="$(now_ms)"
     elapsed=$((end - start))
@@ -489,7 +489,7 @@ run_test() {
       fi
       test_operands+=("$rel")
     done < <({
-      find "$ROOT/src" -type f -name '*.blood' -exec grep -l -E '^test "' {} +
+      find "$ROOT/src" "$ROOT/cli" "$ROOT/examples" -type f -name '*.blood' -exec grep -l -E '^test "' {} +
       find "$ROOT/tools" -mindepth 1 -type d -exec test -e '{}/workspace.blood' ';' -prune \
         -o -type f -name '*.blood' -exec grep -l -E '^test "' {} +
     } | LC_ALL=C sort)

@@ -127,7 +127,7 @@ priv fn is_film_ident(name: str) -> bool {
 }
 
 priv fn is_repo_checkout(root: str) -> bool needs { std.sys.Fs } {
-    (std.sys.Fs.exists(vc_join(root, "src/package.blood")) ?? false)
+    (std.sys.Fs.exists(vc_join(root, "package.blood")) ?? false)
         && (std.sys.Fs.exists(vc_join(root, "scripts/bloodshot")) ?? false)
 }
 

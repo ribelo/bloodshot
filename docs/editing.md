@@ -37,7 +37,7 @@ For variable-rate footage, rotated phone video, other codecs or project comparis
 use `./scripts/bloodshot review cut.mp4 --around f180 --out strip.png --json`.
 
 The first call builds `target/bloodshot-frames` with the pinned Blood toolchain
-([scripts/install-toolchain.sh](../scripts/install-toolchain.sh), [scripts/BLOOD_SHA](../scripts/BLOOD_SHA)) and its standard library.
+([scripts/ci-install-blood.sh](../scripts/ci-install-blood.sh), [package.lock](../package.lock)) and its standard library.
 This tool can build without `bloodshot sync` or a GPU. On macOS it uses Apple's
 built-in frameworks (AVFoundation, CoreMedia, CoreVideo, CoreGraphics, CoreText
 and ImageIO) for decoding, RGB conversion, PNG encoding and captions in one

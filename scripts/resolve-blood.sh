@@ -101,14 +101,11 @@ bs_resolve_blood() {
         tc_ok=1
         ;;
     esac
-    if [[ $tc_ok -eq 1 && -n "$root" && -f "$root/scripts/BLOOD_SHA" ]]; then
-      pin="$(tr -d '[:space:]' < "$root/scripts/BLOOD_SHA")"
-      if [[ "$pin" =~ ^[0-9a-f]{9,40}$ ]]; then
-        tc="$root/.toolchain/blood-0.0.30-${pin:0:9}"
-        if [[ -x "$tc/bin/blood$bin_suffix" ]]; then
-          BLOOD="$tc/bin/blood$bin_suffix"
-          from_toolchain=1
-        fi
+    if [[ $tc_ok -eq 1 && -n "$root" ]]; then
+      tc="$root/.toolchain/blood-0.0.30"
+      if [[ -x "$tc/bin/blood$bin_suffix" ]]; then
+        BLOOD="$tc/bin/blood$bin_suffix"
+        from_toolchain=1
       fi
     fi
     if [[ -n "$BLOOD" ]]; then

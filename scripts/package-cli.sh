@@ -78,15 +78,14 @@ if [[ "$TARGET" == "windows-x64" ]]; then
   export BLOOD_CACHE_DIR="$(cygpath -w "$CACHE_DIR")"
   STAGE_DIR="$(mktemp -d "${TMP_BASE%/}/bloodshot-release-stage.XXXXXX")"
 else
-  bash "$ROOT/scripts/install-toolchain.sh"
-  BLOOD_SHA="$(tr -d '[:space:]' < "$ROOT/scripts/BLOOD_SHA")"
-  TC="$ROOT/.toolchain/blood-0.0.30-${BLOOD_SHA:0:9}"
-  BLOOD="$TC/bin/blood"
-  export BLOOD_STD_STORE="$TC/bin/std-store"
-
   CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-release-cache.XXXXXX")"
   chmod 700 "$CACHE_DIR"
   export BLOOD_CACHE_DIR="$CACHE_DIR"
+
+  bash "$ROOT/scripts/ci-install-blood.sh"
+  TC="$ROOT/.toolchain/blood-0.0.30"
+  BLOOD="$TC/bin/blood"
+  export BLOOD_STD_STORE="$TC/bin/std-store"
 fi
 
 if [[ "$TARGET" == linux-* ]]; then
@@ -95,7 +94,7 @@ if [[ "$TARGET" == linux-* ]]; then
   source "$ROOT/scripts/lib/env.sh"
 fi
 
-CLI_SRC="$ROOT/src/cli/bloodshot.blood"
+CLI_SRC="$ROOT/cli/bloodshot.blood"
 ORIG="$(mktemp)"
 cp -p "$CLI_SRC" "$ORIG"
 restore() {

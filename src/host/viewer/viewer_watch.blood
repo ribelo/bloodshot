@@ -138,7 +138,7 @@ priv fn vw_is_shared_examples_dir(dir: str) -> bool {
     }
     let s = std.text.from_utf8_lossy(norm.view_of())
     for grp in ["flagship", "studies", "bgrep", "hex"] {
-        let suf = "src/examples/$grp"
+        let suf = "examples/$grp"
         if s == suf || s.ends_with("/$suf") { return true }
     }
     false
@@ -193,12 +193,12 @@ priv fn vw_collect_film(mut spec: WatchSpec, target: str, root: str) needs { std
     }
     let groups: [str; 4] = ["flagship", "studies", "bgrep", "hex"]
     let found = for gi in 0..4 {
-        let single = vc_join(root, "src/examples/${groups[gi]}/$target.blood")
+        let single = vc_join(root, "examples/${groups[gi]}/$target.blood")
         if vw_is_regular_file(single) {
             vw_push_target(mut spec.targets, single, true)
             break true
         }
-        let fdir = vc_join(root, "src/examples/${groups[gi]}/$target")
+        let fdir = vc_join(root, "examples/${groups[gi]}/$target")
         let entry = vc_join(fdir, "main.blood")
         if vw_is_regular_file(entry) {
             vw_push_target(mut spec.targets, entry, true)

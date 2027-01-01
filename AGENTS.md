@@ -16,7 +16,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
 - **Commands:** `./scripts/bloodshot help`. **Films:** `./scripts/bloodshot list`.
   **Catalog:** `./scripts/bloodshot catalog "<query>" --json` searches recipes, signatures, CLI
   commands, and film examples. [Film, editing and tracking guides](docs/).
-- **Language:** Blood `0.0.30` (pinned in [scripts/install-toolchain.sh](scripts/install-toolchain.sh) and [scripts/BLOOD_SHA](scripts/BLOOD_SHA); `priv`, `let`, `@derive(Copy)`). A primitive's
+- **Language:** Blood `0.0.30` (pinned in [scripts/ci-install-blood.sh](scripts/ci-install-blood.sh) and [package.lock](package.lock); `priv`, `let`, `@derive(Copy)`). A primitive's
   contract is the `///` header of its file.
 - **Security:** [.github/SECURITY.md](.github/SECURITY.md).
 

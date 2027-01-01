@@ -1,7 +1,7 @@
 # Security Policy
 
 > [!WARNING]
-> **Bloodshot is early pre-alpha (`0.x`) and runs on the Blood version pinned in [`scripts/BLOOD_SHA`](../scripts/BLOOD_SHA) and [`scripts/install-toolchain.sh`](../scripts/install-toolchain.sh). Do not render untrusted films or scenes without OS-level isolation.**
+> **Bloodshot is early pre-alpha (`0.x`) and runs on the Blood version pinned in [`package.lock`](../package.lock) and [`scripts/ci-install-blood.sh`](../scripts/ci-install-blood.sh). Do not render untrusted films or scenes without OS-level isolation.**
 
 ## Report a vulnerability
 

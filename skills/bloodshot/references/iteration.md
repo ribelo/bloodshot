@@ -89,7 +89,7 @@ Use `verify` after source changes. Direct binaries skip the build check. Stills,
 
 For an order check, request a second batch in reverse into a fresh directory. Compare the same frame with `cmp` on raw, non-denoised lossless files; with `denoise_passes` (Celadon sets `3u32`) or OIDN, compare with `./scripts/measure compare` (`psnr_db`, `ssim`, `mae`). Read batch timings with `--json`.
 
-Run the pure-Blood [sheet CLI](../../../src/cli/sheet.blood) through the `sheet` and `image` wrappers (both build on demand):
+Run the pure-Blood [sheet CLI](../../../cli/sheet.blood) through the `sheet` and `image` wrappers (both build on demand):
 
 ```sh
 ./scripts/bloodshot sheet --in target/near --cols 3 --labels --out target/near-sheet.png --json

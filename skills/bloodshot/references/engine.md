@@ -4,7 +4,7 @@ Read [the architecture](../../../ARCHITECTURE.md), [the gate](../../../AGENTS.md
 
 ## Find the owner
 
-`./scripts/bloodshot catalog "sdf_mesh" --limit 3 --json` returns the signature, source and summary. Open the declaration and its `///` contract. Read a nearby test. For live engine limits, materials, transfer, camera and environment variables, run [probe](../../../src/cli/probe.blood) via `./scripts/bloodshot probe --json` (builds on demand; optional `--section all|limits|materials|transfer|camera|env`). If an example in search results is unfamiliar, check `./scripts/bloodshot list --names` before trying to build it.
+`./scripts/bloodshot catalog "sdf_mesh" --limit 3 --json` returns the signature, source and summary. Open the declaration and its `///` contract. Read a nearby test. For live engine limits, materials, transfer, camera and environment variables, run [probe](../../../cli/probe.blood) via `./scripts/bloodshot probe --json` (builds on demand; optional `--section all|limits|materials|transfer|camera|env`). If an example in search results is unfamiliar, check `./scripts/bloodshot list --names` before trying to build it.
 
 | Change | Start here |
 |---|---|
@@ -12,10 +12,10 @@ Read [the architecture](../../../ARCHITECTURE.md), [the gate](../../../AGENTS.md
 | Picture, text or audio primitive | [Stage](../../../src/stage/frame.blood), [text](../../../src/stage/text/), [audio](../../../src/audio/) |
 | Rule or report | [verify](../../../src/verify/check.blood), [rules](../../../src/verify/rules.blood), [sound integration](../../../src/host/capture/verify_scene.blood) |
 | Parameter, CLI or reader | [bindings](../../../src/host/commands/params.blood), [film flags](../../../src/host/commands/command.blood), [dispatch](../../../src/host/commands/cli.blood), [SceneReader](../../../src/host/capture/scene_reader.blood) |
-| New tool | Write it in Blood. Keep the entry small like [qa](../../../src/cli/qa.blood), driver in [host](../../../src/host/qa/qa_cli.blood), computation below. Run via `./scripts/bloodshot qa` (wrapper-managed tools `audio`, `movie`, `qa`, `sheet`, `image`, `probe` and `daylight` build into `target/.bin/` so output folders like `target/qa` never collide; directory targets are refused with exit 1), or build directly with `./scripts/bloodshot build src/cli/qa.blood`. |
-| Shot-specific solvers and films | [studies](simulation.md#the-study-shelf), [flagship](../../../src/examples/flagship/) |
+| New tool | Write it in Blood. Keep the entry small like [qa](../../../cli/qa.blood), driver in [host](../../../src/host/qa/qa_cli.blood), computation below. Run via `./scripts/bloodshot qa` (wrapper-managed tools `audio`, `movie`, `qa`, `sheet`, `image`, `probe` and `daylight` build into `target/.bin/` so output folders like `target/qa` never collide; directory targets are refused with exit 1), or build directly with `./scripts/bloodshot build cli/qa.blood`. |
+| Shot-specific solvers and films | [studies](simulation.md#the-study-shelf), [flagship](../../../examples/flagship/) |
 
-The [manifest](../../../src/package.blood) orders `core → scene → verify → host → leaf`. Code and tests can use earlier batches. Put shared logic low enough for every consumer. Add new folders to the owning batch. `pkg/` is the pinned upstream snapshot. Change a package upstream.
+The [manifest](../../../package.blood) orders `core → scene → verify → host`. Code and tests can use earlier batches. Put shared logic low enough for every consumer. Add new folders to the owning batch. First-party packages are pinned in `package.lock`. Change a package upstream.
 
 ## Trace a pixel
 

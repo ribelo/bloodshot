@@ -59,7 +59,7 @@ fi
 BIN="$ROOT/target/bloodshot_view$BIN_SUFFIX"
 shopt -s nullglob
 INPUTS=(
-  "$ROOT/src/cli/viewer.blood"
+  "$ROOT/cli/viewer.blood"
   "$ROOT"/src/host/viewer/viewer_*.blood
   "$ROOT"/src/host/worker/viewer_*.blood
   "$ROOT/scripts/view"
