@@ -469,3 +469,22 @@ priv fn scene3d_skipped_warnings(bits: u32, os: u8) -> Vec<str> {
     }
     out
 }
+
+/// Bitmask of Metal-only canvas passes that hard-fail on Linux/Windows during capture
+/// (`src/host/capture/capture_post.blood` + `src/linux/unsupported.c`).
+priv const HOST_FAIL_LENS_CARDS: u32 = 1u32
+
+@budget(max_heap_allocs: 0)
+priv fn stage_unsupported_host_bits(stage: Stage, os: u8) -> u32 {
+    if os == 1u8 { return 0u32 }
+    if stage.cards.params.len() > 4 { HOST_FAIL_LENS_CARDS } else { 0u32 }
+}
+
+priv fn host_unsupported_detail(bit: u32, os: u8) -> str {
+    let platform = if os == 0u8 { "Linux" } else if os == 2u8 { "Windows" } else { "non-macOS" }
+    if bit == HOST_FAIL_LENS_CARDS {
+        "$platform: projected lens cards (Stage.card) require Metal on macOS"
+    } else {
+        "$platform: Metal-only canvas pass unsupported on this host"
+    }
+}

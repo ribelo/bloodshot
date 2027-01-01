@@ -1,0 +1,74 @@
+/// Tests for `--lint` host-capability checks: verifies `ExtraRule.UnsupportedHostFeature`
+/// triggers on non-macOS hosts when a film draws Metal-only projected lens cards (`Stage.card`),
+/// while staying silent when `Scene.card_sources` is declared without drawing any card.
+namespace bloodshot
+
+@derive(Copy)
+priv struct HostCapRig {
+    use_lens_card: bool = false
+}
+
+impl Painter for HostCapRig {
+    fn draw(r: HostCapRig, _s: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        if r.use_lens_card {
+            stage.cards.begin(CardLens { focus: 1.0, aperture: 270.0, fringe: 0.0 })
+            stage.card(LensCard { source: 1u32, frame: 0u32, scale: 1.0 })
+        }
+        v.end(move root)
+    }
+}
+
+test "bloodshot.verify: stage_unsupported_host_bits is silent on macOS and flags drawn LensCards on Linux/Windows" {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: 0 })
+    assert stage_unsupported_host_bits(st, 0u8) == 0u32
+    assert stage_unsupported_host_bits(st, 1u8) == 0u32
+
+    st.cards.begin(CardLens { focus: 1.0, aperture: 270.0, fringe: 0.0 })
+    st.card(LensCard { source: 1u32, frame: 0u32, scale: 1.0 })
+    assert stage_unsupported_host_bits(st, 0u8) == HOST_FAIL_LENS_CARDS
+    assert stage_unsupported_host_bits(st, 2u8) == HOST_FAIL_LENS_CARDS
+    assert stage_unsupported_host_bits(st, 1u8) == 0u32
+
+    let d_card = host_unsupported_detail(HOST_FAIL_LENS_CARDS, 0u8)
+    assert d_card.contains("Linux") && d_card.contains("lens cards") && d_card.contains("Metal")
+}
+
+test "bloodshot.verify: verify_picture fails loudly on Linux only when LensCards are actually drawn" {
+    if std.os.target_os() == 1u8 { return }
+    provide { TextHost } {
+        let dur = ms(50)
+
+        // Declaring card_sources without calling Stage.card stays clean (capture_post skips upload).
+        let unused_src_sc = Scene<HostCapRig> {
+            title: "UnusedCardSourcesHostCap"
+            spec: CanvasSpec.hd1080p60()
+            duration_ns: dur
+            rig: HostCapRig { use_lens_card: false }
+            geometry: Geometry3D {}
+            tl: CompiledTimeline.empty(dur)
+            audio: []
+            card_sources: ["target/unused-cards"]
+        }
+        let unused_rep = verify_picture(unused_src_sc, ui.OutlineText {}, VerifyConfig.default())?
+        assert unused_rep.clean() && unused_rep.unsupported_host_features == 0
+
+        let card_sc = Scene<HostCapRig> {
+            title: "CardsHostCap"
+            spec: CanvasSpec.hd1080p60()
+            duration_ns: dur
+            rig: HostCapRig { use_lens_card: true }
+            geometry: Geometry3D {}
+            tl: CompiledTimeline.empty(dur)
+            audio: []
+            card_sources: ["target/unused-cards"]
+        }
+        let card_rep = verify_picture(card_sc, ui.OutlineText {}, VerifyConfig.default())?
+        assert !card_rep.clean() && card_rep.unsupported_host_features == 1
+        let .Some(d0) = card_rep.first_defect else { assert false }
+        assert d0.rule == "unsupported_host_feature" && d0.detail.contains("lens cards")
+        assert card_rep.summary().contains("unsupported_host=1")
+        let js = card_rep.to_json()
+        assert js.contains("\"clean\":false") && js.contains("\"unsupported_host\":1")
+    }
+}

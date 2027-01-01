@@ -1,0 +1,33 @@
+/// Linux/Windows FFI diagnostic tests for `src/linux/unsupported.c`: verifies remaining
+/// Metal-only canvas stubs fail loudly with explicit `Host.canvas_last_error()` messages.
+namespace bloodshot
+
+test "bloodshot.gpu: non-macOS unsupported canvas stubs fail loudly without poisoning fallback paths" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host } {
+        // Clear any prior thread-local error, then verify optional fast-path fallbacks
+        // return 0 without setting `frame.error`.
+        assert Host.canvas_pass_reveal([]) == 1
+        let err_buf = [0u8; 256]
+        assert Host.canvas_last_error(mut err_buf) == 0
+
+        assert Host.canvas_background([], [], [], [], [], [], []) == 0
+        assert Host.canvas_last_error(mut err_buf) == 0
+
+        assert Host.canvas_filtered(0u64, 0u64, 0u32, [], []) == 0
+        assert Host.canvas_last_error(mut err_buf) == 0
+
+        // Hard-fail lens card source and card bank stubs set explicit diagnostics.
+        assert Host.canvas_card_source(1u32, "target/no-cards") == 0
+        let src_err = host_err_text(HostErrorChannel.Canvas, "fallback")
+        assert src_err.contains("lens cards") && src_err.contains("Metal")
+
+        assert Host.canvas_cards([]) == 0
+        let cards_err = host_err_text(HostErrorChannel.Canvas, "fallback")
+        assert cards_err.contains("lens cards") && cards_err.contains("Metal")
+
+        // Leave thread-local canvas error clean for subsequent tests in the same process.
+        assert Host.canvas_pass_reveal([]) == 1
+        assert Host.canvas_last_error(mut err_buf) == 0
+    }
+}

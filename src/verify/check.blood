@@ -224,6 +224,24 @@ priv fn eval_into_slot<Rig: Painter, T: ui.engine.TextSystem>(
     ring.t_next = slot.t_ns
 }
 
+priv fn record_host_capabilities(
+    stage: Stage,
+    frame: u64,
+    mut seen_bits: u32,
+    mut count: u64,
+    mut defects: DefectLog,
+) {
+    let os = std.os.target_os()
+    let bits = stage_unsupported_host_bits(stage, os)
+    let newly = bits & (bits ^ seen_bits)
+    if newly == 0u32 { return }
+    seen_bits = seen_bits | newly
+    if (newly & HOST_FAIL_LENS_CARDS) != 0u32 {
+        count += 1
+        note_defect(mut defects, frame, 0, ExtraRule.UnsupportedHostFeature, host_unsupported_detail(HOST_FAIL_LENS_CARDS, os))
+    }
+}
+
 /// The frame loop of `verify_picture_with_spec`. `tables` carries the exact metrics of a registered
 /// font when the caller measured them (a root that holds `TextHost`); with none, a
 /// user-face run measures through `text`, exactly as before.
@@ -280,6 +298,8 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
     let skipped_bits: u32 = 0u32
     let unmapped_emit: Option<(u64, u64)> = .None
     let grain_watch = GrainSeedWatch {}
+    let unsupported_host_bits: u32 = 0u32
+    let unsupported_host_features: u64 = 0
     let scale_f: f32 = spec.scale.factor().to_f32()
 
     if start_f < end_f {
@@ -291,6 +311,9 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
             unmapped_emit = .Some((slot_cur.f, obj))
         }
         record_grain_seed(mut grain_watch, st.stage.cinema)
+        record_host_capabilities(
+            st.stage, start_f, mut unsupported_host_bits, mut unsupported_host_features, mut st.audit.defects,
+        )
         frames_evaluated += 1
     }
 
@@ -311,6 +334,9 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
                     unmapped_emit = .Some((slot_next.f, obj))
                 }
                 record_grain_seed(mut grain_watch, st.stage.cinema)
+                record_host_capabilities(
+                    st.stage, f + 1, mut unsupported_host_bits, mut unsupported_host_features, mut st.audit.defects,
+                )
                 frames_evaluated += 1
             } else {
                 ring.next.clear()
@@ -329,6 +355,9 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
                     unmapped_emit = .Some((slot_cur.f, obj))
                 }
                 record_grain_seed(mut grain_watch, st.stage.cinema)
+                record_host_capabilities(
+                    st.stage, f + 1, mut unsupported_host_bits, mut unsupported_host_features, mut st.audit.defects,
+                )
                 frames_evaluated += 1
             } else {
                 ring.next.clear()
@@ -456,6 +485,7 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
         dlog.push("/${bloodshot.gpu.GPU_MAX_STROKES}/${bloodshot.gpu.GPU_MAX_SHADER_RECTS})\n")
     }
     if tally.missing_scene_fonts > 0 { dlog.push("  ${ExtraRule.MissingSceneFont.slug()}: count=${tally.missing_scene_fonts}\n") }
+    if unsupported_host_features > 0 { dlog.push("  ${ExtraRule.UnsupportedHostFeature.slug()}: count=$unsupported_host_features\n") }
     if clip_close_races > 0 { dlog.push("  ${ExtraRule.ClipCloseRace.slug()}: count=$clip_close_races\n") }
     if shutter.strobe_risk > 0 {
         dlog.push("  ${ExtraRule.BlurStrobeRisk.slug()}: count=${shutter.strobe_risk}")
@@ -488,6 +518,7 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
         dropped_shapes: tally.dropped_shapes
         gpu_cap_exceeded: tally.gpu_cap_exceeded
         missing_scene_fonts: tally.missing_scene_fonts
+        unsupported_host_features
         gpu_peak
         clip_close_races
         blur_strobe_risk: shutter.strobe_risk

@@ -29,6 +29,18 @@ uint64_t bloodshot_av_open_ex(
 uint64_t bloodshot_av_write_frame(uint64_t, const uint8_t *, uint64_t) { return 0; }
 uint64_t bloodshot_av_finish(uint64_t) { return 0; }
 uint64_t bloodshot_av_abort(uint64_t) { return 0; }
+#ifdef _WIN32
+#define UNSUPPORTED_HOST_OS "Windows"
+#else
+#define UNSUPPORTED_HOST_OS "Linux"
+#endif
+
+#pragma GCC visibility push(hidden)
+void bs_canvas_set_error(const char *msg);
+#pragma GCC visibility pop
+
+// Optional Metal fast paths; return 0 without setting frame.error so callers
+// fall back to `flush_canvas` cleanly (matching macOS `canvas_batch_mac.m`).
 uint64_t bloodshot_canvas_background(
     const void *, uint64_t, const void *, uint64_t, const void *, uint64_t,
     const float *, uint64_t, const void *, uint64_t, const uint64_t *, uint64_t,
@@ -42,11 +54,14 @@ uint64_t bloodshot_canvas_filtered(
 uint64_t bloodshot_cinema_last_gpu_ns(void) { return 0; } // CPU reference pass, no GPU timestamp
 
 // The projected PNG card bank currently uses Metal texture arrays.
-uint64_t bloodshot_canvas_card_source(uint32_t, const uint8_t *, uint64_t) { return 0; }
-uint64_t bloodshot_canvas_cards(const float *, uint64_t) { return 0; }
-#pragma GCC visibility push(hidden)
-void bs_canvas_set_error(const char *msg);
-#pragma GCC visibility pop
+uint64_t bloodshot_canvas_card_source(uint32_t, const uint8_t *, uint64_t) {
+  bs_canvas_set_error(UNSUPPORTED_HOST_OS ": projected lens cards (Scene.card_sources) require Metal on macOS");
+  return 0;
+}
+uint64_t bloodshot_canvas_cards(const float *, uint64_t) {
+  bs_canvas_set_error(UNSUPPORTED_HOST_OS ": projected lens cards (Stage.card) require Metal on macOS");
+  return 0;
+}
 static uint64_t stage_canvas_result(const char *err) {
   bs_canvas_set_error(err);
   return err ? 0u : 1u;
