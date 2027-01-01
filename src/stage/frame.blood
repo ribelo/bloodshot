@@ -176,8 +176,8 @@ pub fn Stage.for_spec(move tl: CompiledTimeline, spec: CanvasSpec) -> Stage {
         under: Vec.with_capacity(STAGE_MAX_UNDER)
         // Room for a 43×9 dot-lattice instrument alongside a scene's own lights.
         lights: Vec.with_capacity(STAGE_MAX_LIGHTS)
-        // A full Metal frame of tris (`bloodshot.gpu.GPU_MAX_TRIS`), so warm frames never grow it.
-        tris: Vec.with_capacity(bloodshot.gpu.GPU_MAX_TRIS)
+        // A full Metal frame of tris (`bloodshot.gpu.triangle_capacity()`), so warm frames never grow it.
+        tris: Vec.with_capacity(bloodshot.gpu.triangle_capacity())
         images: Vec.with_capacity(STAGE_MAX_IMAGES)
         videos: Vec.with_capacity(ui.MAX_EXTERNAL.to_u64())
         glides: Vec.with_capacity(STAGE_MAX_GLIDES)
@@ -472,7 +472,7 @@ pub fn Stage.light(mut st: Stage, q: ui.engine.QuadInst) {
 @inline
 pub fn Stage.tri_limit(st: Stage) -> u64 {
     if st.layered_tri_limit is .Some(limit) { return limit }
-    bloodshot.gpu.GPU_MAX_TRIS
+    bloodshot.gpu.triangle_capacity()
 }
 
 /// Queues one world-space triangle, recording overflow instead of growing the reserved buffer.

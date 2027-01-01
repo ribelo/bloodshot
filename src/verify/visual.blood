@@ -425,14 +425,14 @@ priv fn layered_tri_violation(stage: Stage, li: u64, n: u64, cap: u64) -> Option
     if n > cap {
         return .Some("layer $layer_no tris $n > $cap")
     }
-    if n <= bloodshot.gpu.GPU_MAX_TRIS { return .None }
+    if n <= bloodshot.gpu.triangle_capacity() { return .None }
     let l = stage.layers[li]
     let hi = std.num.min<u64>(l.tri_hi, stage.tris.len())
     let lo = std.num.min<u64>(l.tri_lo, hi)
     let (clipped, overlay) = oversized_mesh_flag_counts(stage.tris.view_of()[lo..hi])
     let bad_scale = stage.output.scale != BackingScale.OneX
     if !bad_scale && clipped == 0 && overlay == 0 { return .None }
-    let msg = "layer $layer_no has $n tris (>${bloodshot.gpu.GPU_MAX_TRIS}): "
+    let msg = "layer $layer_no has $n tris (>${bloodshot.gpu.triangle_capacity()}): "
     if bad_scale {
         msg.push("oversized project mesh requires a 1x canvas (got ${stage.output.scale.factor()}x)")
     }
@@ -458,7 +458,7 @@ priv fn check_layered_gpu_budget(
     let b = bloodshot.gpu.Budget.from_frame(fb, stage.shaders, stage.layers)
     tally.gpu_peak = bloodshot.gpu.Budget.peak(tally.gpu_peak, b)
     let tri_only_cap = std.num.max<u64>(
-        bloodshot.gpu.GPU_MAX_TRIS,
+        bloodshot.gpu.triangle_capacity(),
         std.num.min<u64>(limit, TEXT_MESH_MAX_TRIS),
     )
     let in_layers: u64 = 0
@@ -467,15 +467,15 @@ priv fn check_layered_gpu_budget(
         let l = stage.layers[li]
         let n = if l.tri_hi > l.tri_lo { l.tri_hi - l.tri_lo } else { 0 }
         in_layers += n
-        let cap = if layer_is_tri_only(stage, li) { tri_only_cap } else { bloodshot.gpu.GPU_MAX_TRIS }
+        let cap = if std.os.target_os() == 0u8 { std.num.min<u64>(limit, bloodshot.gpu.triangle_capacity()) } else if layer_is_tri_only(stage, li) { tri_only_cap } else { bloodshot.gpu.triangle_capacity() }
         if over_tris is .None {
             over_tris = layered_tri_violation(stage, li, n, cap)
         }
     }
     let total = fb.tris.len()
     let base = if total > in_layers { total - in_layers } else { 0 }
-    if base > bloodshot.gpu.GPU_MAX_TRIS && over_tris is .None {
-        over_tris = .Some("base pass tris $base > ${bloodshot.gpu.GPU_MAX_TRIS}")
+    if base > bloodshot.gpu.triangle_capacity() && over_tris is .None {
+        over_tris = .Some("base pass tris $base > ${bloodshot.gpu.triangle_capacity()}")
     }
     let rest = bloodshot.gpu.Budget { tris: 0, ..b }
     if over_tris is .None && !rest.exceeded() { return }

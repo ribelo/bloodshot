@@ -102,24 +102,24 @@ priv fn gpu_cap_scene(n_tris: u64) -> Scene<GpuCapRig> {
     }
 }
 
-test "bloodshot.gpu: verify fails a 4097-tri frame with gpu_cap_exceeded and passes 4096" {
+test "bloodshot.gpu: verify rejects one past the host triangle cap and passes the boundary" {
     provide { TextHost } {
         let text = ui.OutlineText {}
-        let at_cap = try { verify_picture(gpu_cap_scene(4096), text, VerifyConfig.default())? } catch { _ => { assert false; return } }
+        let at_cap = try { verify_picture(gpu_cap_scene(bloodshot.gpu.triangle_capacity()), text, VerifyConfig.default())? } catch { _ => { assert false; return } }
         assert at_cap.gpu_cap_exceeded == 0
-        assert at_cap.gpu_peak.tris == bloodshot.gpu.GPU_MAX_TRIS
+        assert at_cap.gpu_peak.tris == bloodshot.gpu.triangle_capacity()
         assert at_cap.clean()
 
-        let over = try { verify_picture(gpu_cap_scene(4097), text, VerifyConfig.default())? } catch { _ => { assert false; return } }
+        let over = try { verify_picture(gpu_cap_scene(bloodshot.gpu.triangle_capacity() + 1), text, VerifyConfig.default())? } catch { _ => { assert false; return } }
         assert !over.clean()
         assert over.gpu_cap_exceeded == over.frames_checked
-        assert over.gpu_peak.tris == 4097
+        assert over.gpu_peak.tris == bloodshot.gpu.triangle_capacity() + 1
         let .Some(d) = over.first_defect else { assert false; return }
         assert d.rule == "gpu_cap_exceeded" && d.frame == 0
         let j = over.to_json()
         assert j.contains("\"clean\":false")
         assert j.contains("\"gpu_cap\":${over.frames_checked}")
-        assert j.contains("\"peak_tris\":4097")
+        assert j.contains("\"peak_tris\":${bloodshot.gpu.triangle_capacity() + 1}")
     }
 }
 
@@ -202,12 +202,12 @@ test "bloodshot.gpu: verify aligns layered triangle budget with per-layer upload
         let mixed_over = verify_picture(layered_tri_scene(LayeredTriRig {
             n_layers: 1, per_layer: 5000, base_tris: 0, limit: .Some(6000), mixed: true,
         }), text, cfg)?
-        assert mixed_over.gpu_cap_exceeded == mixed_over.frames_checked
+        assert mixed_over.gpu_cap_exceeded == (if std.os.target_os() == 0u8 { 0 } else { mixed_over.frames_checked })
 
         let single_pass_over = verify_picture(layered_tri_scene(LayeredTriRig {
             n_layers: 0, per_layer: 0, base_tris: 4097, limit: .Some(6000), mixed: false,
         }), text, cfg)?
-        assert single_pass_over.gpu_cap_exceeded == single_pass_over.frames_checked
+        assert single_pass_over.gpu_cap_exceeded == (if std.os.target_os() == 0u8 { 0 } else { single_pass_over.frames_checked })
     }
 }
 
@@ -220,28 +220,40 @@ test "bloodshot.gpu: verify rejects oversized 2D triangle layers with clipped, o
         let clipped_over = verify_picture(layered_tri_scene(LayeredTriRig {
             n_layers: 1, per_layer: 4097, base_tris: 0, limit: .Some(6000), mixed: false, clip_ix: 0u32,
         }), text, cfg)?
-        assert !clipped_over.clean()
-        assert clipped_over.gpu_cap_exceeded == clipped_over.frames_checked
-        let .Some(cd) = clipped_over.first_defect else { assert false; return }
-        assert cd.rule == "gpu_cap_exceeded" && cd.detail.contains("layer 1") && cd.detail.contains("4097") && cd.detail.contains("clipped")
+        if std.os.target_os() == 0u8 {
+            assert clipped_over.clean() && clipped_over.gpu_cap_exceeded == 0
+        } else {
+            assert !clipped_over.clean()
+            assert clipped_over.gpu_cap_exceeded == clipped_over.frames_checked
+            let .Some(cd) = clipped_over.first_defect else { assert false; return }
+            assert cd.rule == "gpu_cap_exceeded" && cd.detail.contains("layer 1") && cd.detail.contains("4097") && cd.detail.contains("clipped")
+        }
 
         // Overlay bit (QUAD_OVERLAY) is rejected by native oversized-mesh upload.
         let overlay_over = verify_picture(layered_tri_scene(LayeredTriRig {
             n_layers: 1, per_layer: 4097, base_tris: 0, limit: .Some(6000), mixed: false, tri_flags: ui.engine.QUAD_OVERLAY,
         }), text, cfg)?
-        assert !overlay_over.clean()
-        assert overlay_over.gpu_cap_exceeded == overlay_over.frames_checked
-        let .Some(od) = overlay_over.first_defect else { assert false; return }
-        assert od.rule == "gpu_cap_exceeded" && od.detail.contains("layer 1") && od.detail.contains("4097") && od.detail.contains("overlay")
+        if std.os.target_os() == 0u8 {
+            assert overlay_over.clean() && overlay_over.gpu_cap_exceeded == 0
+        } else {
+            assert !overlay_over.clean()
+            assert overlay_over.gpu_cap_exceeded == overlay_over.frames_checked
+            let .Some(od) = overlay_over.first_defect else { assert false; return }
+            assert od.rule == "gpu_cap_exceeded" && od.detail.contains("layer 1") && od.detail.contains("4097") && od.detail.contains("overlay")
+        }
 
         // Non-1x canvas (Retina2x) is rejected by native oversized-mesh upload.
         let retina_over = verify_picture(layered_tri_scene(LayeredTriRig {
             n_layers: 1, per_layer: 4097, base_tris: 0, limit: .Some(6000), mixed: false, scale: BackingScale.Retina2x,
         }), text, cfg)?
-        assert !retina_over.clean()
-        assert retina_over.gpu_cap_exceeded == retina_over.frames_checked
-        let .Some(rd) = retina_over.first_defect else { assert false; return }
-        assert rd.rule == "gpu_cap_exceeded" && rd.detail.contains("layer 1") && rd.detail.contains("4097") && rd.detail.contains("1x")
+        if std.os.target_os() == 0u8 {
+            assert retina_over.clean() && retina_over.gpu_cap_exceeded == 0
+        } else {
+            assert !retina_over.clean()
+            assert retina_over.gpu_cap_exceeded == retina_over.frames_checked
+            let .Some(rd) = retina_over.first_defect else { assert false; return }
+            assert rd.rule == "gpu_cap_exceeded" && rd.detail.contains("layer 1") && rd.detail.contains("4097") && rd.detail.contains("1x")
+        }
 
         // Sharp-edge flags with NO_CLIP on a 1x canvas remain valid above 4096.
         let sharp_ok = verify_picture(layered_tri_scene(LayeredTriRig {
@@ -314,8 +326,8 @@ test "bloodshot.gpu: warm eval_scene_frame_into takes 4096 Stage tris on a plain
     }
     st.begin()
     let t = ui.engine.tri_zero()
-    for _ in 0..(bloodshot.gpu.GPU_MAX_TRIS + 3) { st.tri(t) }
-    assert st.tris.len() == bloodshot.gpu.GPU_MAX_TRIS
+    for _ in 0..(bloodshot.gpu.triangle_capacity() + 3) { st.tri(t) }
+    assert st.tris.len() == bloodshot.gpu.triangle_capacity()
     assert st.dropped == 3
 }
 

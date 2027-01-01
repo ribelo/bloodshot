@@ -481,7 +481,7 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
         dlog.push("  ${ExtraRule.GpuCapExceeded.slug()}: count=${tally.gpu_cap_exceeded}")
         dlog.push(" peak tris=${gpu_peak.tris} quads=${gpu_peak.quads}")
         dlog.push(" strokes=${gpu_peak.strokes} shader_rects=${gpu_peak.shader_rects}")
-        dlog.push(" (caps ${bloodshot.gpu.GPU_MAX_TRIS}/${bloodshot.gpu.GPU_MAX_QUADS}")
+        dlog.push(" (caps ${bloodshot.gpu.triangle_capacity()}/${bloodshot.gpu.GPU_MAX_QUADS}")
         dlog.push("/${bloodshot.gpu.GPU_MAX_STROKES}/${bloodshot.gpu.GPU_MAX_SHADER_RECTS})\n")
     }
     if tally.missing_scene_fonts > 0 { dlog.push("  ${ExtraRule.MissingSceneFont.slug()}: count=${tally.missing_scene_fonts}\n") }

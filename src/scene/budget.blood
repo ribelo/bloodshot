@@ -1,15 +1,17 @@
-/// GPU instance budgets: the single source of truth for Metal's per-frame instance caps.
-///
-/// `pkg/ui/mac/metal_mac.m` sizes its instance buffers at `MAX_QUADS`, `MAX_TRIS` and
-/// `MAX_STROKES` (4096 each) and silently stops drawing past them; ShaderStamp takes at most
-/// `BM_SH_MAX_RECTS` (256) 16-float rects a pass, and the runner refuses a larger pass.
-/// `bloodshot.verify` reads every evaluated frame through `Budget.from_frame` and fails `--lint`
-/// loudly (`gpu_cap_exceeded`) instead of letting a film clip on the GPU. `frame_buffers` reserves exactly these caps, so a frame up to
-/// the cap never grows a buffer inside the zero-allocation compose path.
+/// GPU instance budgets, shared by allocation, capture, probe and verification.
+/// Linux pkg/ui grows its storage buffer on demand. Other hosts retain the
+/// portable 4096-instance ring and the dedicated project mesh path.
 namespace bloodshot.gpu
 
 /// Metal `MAX_TRIS` (`pkg/ui/mac/metal_mac.m`).
 pub const GPU_MAX_TRIS: u64 = 4096
+
+/// Largest mixed pass on this host. 65,536 TriInst records occupy 4 MiB.
+@inline
+pub fn triangle_capacity() -> u64 {
+    if std.os.target_os() == 0u8 { 65536 } else { GPU_MAX_TRIS }
+}
+
 /// Metal `MAX_QUADS` (`pkg/ui/mac/metal_mac.m`).
 pub const GPU_MAX_QUADS: u64 = 4096
 /// Metal `MAX_STROKES` (`pkg/ui/mac/metal_mac.m`).
@@ -85,7 +87,7 @@ pub fn shader_pass_rects(shaders: [ShaderInst], pass: LayerPass, layers: [LayerI
 /// How many of the four caps this frame breaks (`0` when Metal draws every instance).
 pub fn Budget.caps_exceeded(b: Budget) -> u64 {
     let n: u64 = 0
-    if b.tris > GPU_MAX_TRIS { n += 1 }
+    if b.tris > triangle_capacity() { n += 1 }
     if b.quads > GPU_MAX_QUADS { n += 1 }
     if b.strokes > GPU_MAX_STROKES { n += 1 }
     if b.shader_rects > GPU_MAX_SHADER_RECTS { n += 1 }
@@ -112,10 +114,10 @@ pub fn Budget.zero() -> Budget {
     Budget { tris: 0, quads: 0, strokes: 0, shader_rects: 0 }
 }
 
-/// Names every broken cap, e.g. `tris 4097 > 4096`, for the defect log.
+/// Names every broken cap, e.g. `tris ${triangle_capacity() + 1} > ${triangle_capacity()}`, for the defect log.
 pub fn Budget.describe(b: Budget) -> str {
     let out = ""
-    if b.tris > GPU_MAX_TRIS { out.push("tris ${b.tris} > $GPU_MAX_TRIS") }
+    if b.tris > triangle_capacity() { out.push("tris ${b.tris} > ${triangle_capacity()}") }
     if b.quads > GPU_MAX_QUADS {
         if out.len > 0 { out.push(", ") }
         out.push("quads ${b.quads} > $GPU_MAX_QUADS")
@@ -134,7 +136,7 @@ pub fn Budget.describe(b: Budget) -> str {
 /// Grows `fb`'s tri, quad and stroke buffers to hold a full Metal frame, so zero-allocation
 /// compose code (`Stage.compose_lights`, `copy_fb_into`) never traps on a frame within the caps.
 pub fn reserve_caps(mut fb: ui.engine.FrameBuffers) {
-    if fb.tris.len() < GPU_MAX_TRIS { fb.tris.reserve(GPU_MAX_TRIS - fb.tris.len()) }
+    if fb.tris.len() < triangle_capacity() { fb.tris.reserve(triangle_capacity() - fb.tris.len()) }
     if fb.quads.len() < GPU_MAX_QUADS { fb.quads.reserve(GPU_MAX_QUADS - fb.quads.len()) }
     if fb.strokes.len() < GPU_MAX_STROKES { fb.strokes.reserve(GPU_MAX_STROKES - fb.strokes.len()) }
 }
@@ -150,21 +152,21 @@ test "bloodshot.gpu: caps match Metal and Budget counts each broken cap" {
     assert GPU_MAX_TRIS == 4096 && GPU_MAX_QUADS == 4096 && GPU_MAX_STROKES == 4096
     let ok = Budget { tris: 4096, quads: 4096, strokes: 4096 }
     assert !ok.exceeded() && ok.caps_exceeded() == 0
-    let tri = Budget { tris: 4097, quads: 10, strokes: 0 }
+    let tri = Budget { tris: triangle_capacity() + 1, quads: 10, strokes: 0 }
     assert tri.exceeded() && tri.caps_exceeded() == 1
-    assert tri.describe() == "tris 4097 > 4096"
-    let all = Budget { tris: 5000, quads: 4097, strokes: 9000 }
+    assert tri.describe() == "tris ${triangle_capacity() + 1} > ${triangle_capacity()}"
+    let all = Budget { tris: triangle_capacity() + 2, quads: 4097, strokes: 9000 }
     assert all.caps_exceeded() == 3
     let p = Budget.peak(tri, all)
-    assert p.tris == 5000 && p.quads == 4097 && p.strokes == 9000
+    assert p.tris == triangle_capacity() + 2 && p.quads == 4097 && p.strokes == 9000
 }
 
 test "bloodshot.gpu: Budget holds a pass to ShaderStamp's 256 rects, an InkWater costing three" {
     assert GPU_MAX_SHADER_RECTS == SHADER_MAX_RECTS && Budget.zero().shader_rects == 0
     let at_cap = Budget { tris: 0, quads: 0, strokes: 0, shader_rects: 256 }
     assert !at_cap.exceeded() && at_cap.caps_exceeded() == 0
-    let over = Budget { tris: 4097, quads: 0, strokes: 0, shader_rects: 257 }
-    assert over.caps_exceeded() == 2 && over.describe() == "tris 4097 > 4096, shader_rects 257 > 256"
+    let over = Budget { tris: triangle_capacity() + 1, quads: 0, strokes: 0, shader_rects: 257 }
+    assert over.caps_exceeded() == 2 && over.describe() == "tris ${triangle_capacity() + 1} > ${triangle_capacity()}, shader_rects 257 > 256"
     assert Budget.peak(at_cap, over).shader_rects == 257
     // 85 InkWaters pack 255 rects and fit; an 86th takes the pass to 258.
     let water = ShaderInst {
@@ -195,8 +197,8 @@ test "bloodshot.gpu: Budget holds a pass to ShaderStamp's 256 rects, an InkWater
 test "bloodshot.gpu: frame_buffers holds a full Metal frame of tris without growing" {
     let fb = frame_buffers()
     let t = ui.engine.tri_zero()
-    for _ in 0..GPU_MAX_TRIS { fb.tris.push(t) }
-    assert Budget.from_buffers(fb).tris == 4096
+    for _ in 0..triangle_capacity() { fb.tris.push(t) }
+    assert Budget.from_buffers(fb).tris == triangle_capacity()
     assert !Budget.from_buffers(fb).exceeded()
     fb.tris.push(t)
     assert Budget.from_buffers(fb).exceeded()
@@ -205,27 +207,27 @@ test "bloodshot.gpu: frame_buffers holds a full Metal frame of tris without grow
 test "bloodshot.gpu: Budget.from_frame counts triangles per layer pass, keeping single-pass cap" {
     let fb = ui.engine.FrameBuffers.new()
     let t = ui.engine.tri_zero()
-    for _ in 0..5000 { fb.tris.push(t) }
+    for _ in 0..(triangle_capacity() + 1000) { fb.tris.push(t) }
     let no_shaders: [ShaderInst; 0] = []
     let no_layers: [LayerInst; 0] = []
     let flat = Budget.from_frame(fb, no_shaders, no_layers)
-    assert flat.tris == 5000 && flat.exceeded()
+    assert flat.tris == triangle_capacity() + 1000 && flat.exceeded()
 
-    // Two layers of 2500 triangles each upload separately and both fit inside 4096.
+    // Two separately submitted layers fit.
     let split = [
         LayerInst { tri_lo: 0, tri_hi: 2500, ..LayerInst.zero() },
-        LayerInst { tri_lo: 2500, tri_hi: 5000, ..LayerInst.zero() },
+        LayerInst { tri_lo: 2500, tri_hi: triangle_capacity() + 1000, ..LayerInst.zero() },
     ]
     let layered = Budget.from_frame(fb, no_shaders, split)
-    assert layered.tris == 2500 && !layered.exceeded()
+    assert layered.tris == triangle_capacity() - 1500 && !layered.exceeded()
 
-    // One layer of 4097 triangles still exceeds the per-pass cap.
-    let heavy = [LayerInst { tri_lo: 0, tri_hi: 4097, ..LayerInst.zero() }]
+    // One layer of one extra triangle still exceeds the per-pass cap.
+    let heavy = [LayerInst { tri_lo: 0, tri_hi: triangle_capacity() + 1, ..LayerInst.zero() }]
     let over = Budget.from_frame(fb, no_shaders, heavy)
-    assert over.tris == 4097 && over.exceeded()
+    assert over.tris == triangle_capacity() + 1 && over.exceeded()
 
-    // A tiny layer leaves 4500 triangles in the base pass, which still exceeds 4096.
+    // A tiny layer leaves too many triangles in the base pass.
     let base_heavy = [LayerInst { tri_lo: 0, tri_hi: 500, ..LayerInst.zero() }]
     let base_over = Budget.from_frame(fb, no_shaders, base_heavy)
-    assert base_over.tris == 4500 && base_over.exceeded()
+    assert base_over.tris == triangle_capacity() + 500 && base_over.exceeded()
 }

@@ -257,9 +257,9 @@ test "bloodshot.textanim: empty ink is free; over-budget and invalid draws never
         assert st.animated_text(small, 0.0, 0.0, [TextAnimator {}], [bad], 0) == .Some(TextAnimatorError.InvalidProperty)
         assert st.animated_text(small, 0.0, 0.0, [TextAnimator {}], [], 0) == .Some(TextAnimatorError.SelectorCount)
         assert st.dropped == 3 && st.tris.len() == 0
-        for _ in 1..bloodshot.gpu.GPU_MAX_TRIS { st.tri(ui.engine.tri_zero()) }
+        for _ in 1..bloodshot.gpu.triangle_capacity() { st.tri(ui.engine.tri_zero()) }
         assert st.animated_text(small, 0.0, 0.0, [], [], 0) == .Some(TextAnimatorError.TriangleBudget)
-        assert st.tris.len() == bloodshot.gpu.GPU_MAX_TRIS - 1 && st.dropped == 4
+        assert st.tris.len() == bloodshot.gpu.triangle_capacity() - 1 && st.dropped == 4
     }
 }
 
@@ -289,7 +289,7 @@ test "bloodshot.textanim: 41 mixed-case letters fit one animated Stage draw with
         let lift: [TextAnimator; 1] = [TextAnimator { ty: -14.0, sx: 0.86, sy: 1.12, rotate_deg: 9.0, opacity: 0.75 }]
         let sweep = RangeSelector { shape: RangeShape.Smooth, basis: RangeBasis.CharactersExcludingSpaces }
         assert l.lines == 2 && l.non_spaces == 41
-        assert l.draw_error == .None && l.triangles.len() < bloodshot.gpu.GPU_MAX_TRIS
+        assert l.draw_error == .None && l.triangles.len() < bloodshot.gpu.triangle_capacity()
         let caps = m.animator_layout("EVERY LITTLE THING WE DO\nWILL MAKE THE DIFFERENCE",
             TypeStyle { size_pt: 52.0, face: ui.FACE_SEMIBOLD })?
         assert caps.non_spaces == 41 && caps.draw_error == .None

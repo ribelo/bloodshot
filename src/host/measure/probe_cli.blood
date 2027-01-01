@@ -75,7 +75,7 @@ priv fn probe_limits_json() -> str {
     let cam_bytes = CAM_WORDS * 4
     let o: str = "{"
     o.push("\"two_d\":{")
-    o.push("\"max_tris\":${bloodshot.gpu.GPU_MAX_TRIS},")
+    o.push("\"max_tris\":${bloodshot.gpu.triangle_capacity()},")
     o.push("\"max_quads\":${bloodshot.gpu.GPU_MAX_QUADS},")
     o.push("\"max_strokes\":${bloodshot.gpu.GPU_MAX_STROKES},")
     o.push("\"shader_max_rects_per_pass\":${bloodshot.gpu.SHADER_MAX_RECTS},")
@@ -228,7 +228,7 @@ priv fn probe_render_text(sec: ProbeSection) -> str {
     let o: str = ""
     if sec is .All || sec is .Limits {
         o.push("[limits]\n")
-        o.push("  2D: tris=${bloodshot.gpu.GPU_MAX_TRIS} quads=${bloodshot.gpu.GPU_MAX_QUADS} ")
+        o.push("  2D: tris=${bloodshot.gpu.triangle_capacity()} quads=${bloodshot.gpu.GPU_MAX_QUADS} ")
         o.push("strokes=${bloodshot.gpu.GPU_MAX_STROKES} shader_rects=${bloodshot.gpu.SHADER_MAX_RECTS}/pass ")
         o.push("(${bloodshot.gpu.SHADER_FRAME_CAP}/frame) layers=${bloodshot.gpu.LAYER_MAX} linear_stack=8 ")
         o.push("(<=4096x2160)\n")
@@ -354,7 +354,7 @@ test "probe.cli: --json decodes cleanly for all sections and matches live engine
         let lim = cur.field("limits")?
         let d2 = lim.field("two_d")?
         let d3 = lim.field("three_d")?
-        assert d2.field("max_tris")?.as_u64()? == bloodshot.gpu.GPU_MAX_TRIS
+        assert d2.field("max_tris")?.as_u64()? == bloodshot.gpu.triangle_capacity()
         assert d2.field("max_quads")?.as_u64()? == bloodshot.gpu.GPU_MAX_QUADS
         assert d2.field("max_strokes")?.as_u64()? == bloodshot.gpu.GPU_MAX_STROKES
         assert d2.field("shader_max_rects_per_pass")?.as_u64()? == bloodshot.gpu.SHADER_MAX_RECTS

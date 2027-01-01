@@ -8,10 +8,13 @@ pub fn project_mesh_count(stage: Stage, fb: ui.engine.FrameBuffers, pass: bloods
         fail err(ErrorKind.Cli, "project frame dropped ${stage.dropped} draw(s)")
     }
     let n = fb.tris.len()
-    if n <= bloodshot.gpu.GPU_MAX_TRIS { return 0 }
+    if std.os.target_os() == 0u8 && n > std.num.min<u64>(stage.tri_limit(), bloodshot.gpu.triangle_capacity()) {
+        fail err(ErrorKind.Cli, "pass needs $n triangles, outside the Linux triangle budget")
+    }
+    if n <= bloodshot.gpu.triangle_capacity() { return 0 }
     let index = match pass {
         .Layer { index } => index
-        _ => fail err(ErrorKind.Cli, "base pass needs $n triangles, limit ${bloodshot.gpu.GPU_MAX_TRIS} per upload")
+        _ => fail err(ErrorKind.Cli, "base pass needs $n triangles, limit ${bloodshot.gpu.triangle_capacity()} per upload")
     }
     if stage.layered_tri_limit.is_none() || n > stage.tri_limit() || n > TEXT_MESH_MAX_TRIS {
         fail err(ErrorKind.Cli, "layer ${index + 1} needs $n triangles, outside the project triangle budget")

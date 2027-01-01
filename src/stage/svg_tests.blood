@@ -329,7 +329,7 @@ test "bloodshot.stage_svg: max_tris and max_strokes fail closed atomically" {
     assert st.tris.is_empty() && v.decl.strokes.is_empty()
 
     // Remaining Stage triangle capacity is also respected.
-    for _ in 0..(bloodshot.gpu.GPU_MAX_TRIS - 2) {
+    for _ in 0..(bloodshot.gpu.triangle_capacity() - 2) {
         st.tri(ui.engine.tri_zero())
     }
     let before = st.tris.len()
